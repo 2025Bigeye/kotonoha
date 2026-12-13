@@ -1,0 +1,9 @@
+# 打包产物（走 Releases，不入库）
+dist/
+*.zip
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

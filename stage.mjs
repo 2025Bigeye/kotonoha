@@ -1,0 +1,578 @@
+// kotonoha/stage.mjs
+// 渲染：三行（罗马音 / 振り仮名 / 中文）或四行（多一行汉字原文）。
+// 每个词在三行上对齐，词与词之间用 Canvas 画动态光束。
+//
+// 约束（项目 frontend-runtime-guardrails）：逐帧只画 Canvas；DOM 文本只在换行、
+// 换行数、改设置时重建；不自开 requestAnimationFrame，用 ctx.onFrame。
+
+import { buildUnits, hasAnnotations, unitProgress } from './align.mjs';
+import { demoAsLines, demoAnnotationAt } from './demo.mjs';
+
+const ROWS_3 = ['romaji', 'kana', 'cn'];
+const ROWS_4 = ['romaji', 'kana', 'jp', 'cn'];
+const ALL_ROWS = ROWS_4;
+
+/** 每行相对高度。 */
+const ROW_WEIGHT = { romaji: 0.62, kana: 1, jp: 1, cn: 0.78 };
+
+/** 字号基准（CSS px），再乘宿主全局歌词字号。 */
+// 基准字号（CSS px），再乘宿主全局歌词字号。v0.1.1 起从 34 提到 52：
+// 用户在真实播放页反馈「显示效果要大一点」。
+const BASE_FONT = 52;
+
+/** 光束透明度：未唱 / 唱过 / 正在唱。 */
+const ALPHA_FUTURE = 0.18;
+const ALPHA_PAST = 0.26;
+
+/**
+ * 挂载一次。
+ * @param {any} folium
+ * @param {HTMLElement} container
+ * @param {any} ctx
+ * @param {number} initialRows 初始行数（来自设置）
+ * @param {() => number} readRows 读当前行数设置
+ * @param {(song: any, lines: readonly any[], view: readonly any[]) => Record<string, any[]>} annotationsOf
+ *        取注解表：键是行 id 或整行文本，值是逐词 {kana,romaji,cn}
+ */
+export function mountKotonoha(folium, container, ctx, initialRows, readRows, annotationsOf) {
+    const root = document.createElement('div');
+    root.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;';
+    container.appendChild(root);
+
+    const canvas = document.createElement('canvas');
+    canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;';
+    root.appendChild(canvas);
+    const painter = canvas.getContext('2d');
+
+    /** @type {Record<string, HTMLElement>} */
+    const boxes = {};
+    for (const key of ALL_ROWS) {
+        const box = document.createElement('div');
+        box.style.cssText =
+            'position:absolute;left:0;right:0;display:flex;justify-content:center;align-items:center;white-space:pre;opacity:0;';
+        root.appendChild(box);
+        boxes[key] = box;
+    }
+
+    let rows = clampRows(initialRows);
+    let activeRows = rows === 4 ? ROWS_4 : ROWS_3;
+    let size = { width: 0, height: 0 };
+
+    /** @type {{ unitCount: number, units: any[], spans: Record<string, HTMLElement[]> }} */
+    let state = {
+        unitCount: 0, units: [],
+        spans: { romaji: [], kana: [], jp: [], cn: [] },
+        phases: { romaji: [], kana: [], jp: [], cn: [] },
+        // spanUnit[key][列号] = 这个词在 units 里的序号（中文行会与列号不同序）
+        spanUnit: { romaji: null, kana: null, jp: null, cn: null },
+        colOfUnit: { romaji: null, kana: null, jp: null, cn: null },
+    };
+    let needsPaint = true;
+    /** @type {{ x1: number, y1: number, x2: number, y2: number, unitIndex: number }[]} */
+    let links = [];
+    let renderedKey = '';
+    let renderedTime = Number.NaN;
+    let renderedTheme = '';
+    let renderedColors = '';
+    let renderedShowText = true;
+    /** 下一帧需要重新量连线端点（布局刚变过）。 */
+    let pendingRelink = false;
+
+    function clampRows(value) {
+        return Math.round(Number(value)) === 4 ? 4 : 3;
+    }
+
+    /** 屏幕上要显示的行：宿主 lyrics 为空时用内置示例。 */
+    const view = () => {
+        const host = ctx.lines;
+        return Array.isArray(host) && host.length > 0 ? host : DEMO_LINES_AS_LINES();
+    };
+
+    /** 内置示例包成 FoliumLine 形状（每条只包一次，缓存住）。 */
+    let demoViewCache = null;
+    function DEMO_LINES_AS_LINES() {
+        if (!demoViewCache) demoViewCache = demoAsLines();
+        return demoViewCache;
+    }
+
+    /** 某行的注解：内置示例用手写数据，其余查 AI 缓存。 */
+    const annotationOf = (line) => {
+        if (line && String(line.id ?? '').startsWith('kotonoha-demo-')) {
+            const index = Number(String(line.id).split('-').pop());
+            return demoAnnotationAt(index);
+        }
+        const table = annotationsOf(ctx.song, ctx.lines, view()) || {};
+        return table[line?.id ?? line?.fullText ?? ''] ?? null;
+    };
+
+    /**
+     * 当前要显示的行号。
+     *
+     * 宿主有歌词时用宿主行号（-1 表示行间空隙）。宿主没有歌词时 view() 会回退到
+     * 内置示例，而纯音乐播放时 getLineIndex() 恒为 -1——那样示例永远不显示。
+     * 所以回退到示例时，按 demo 自己的时间轴（行起点）推一个行号出来。
+     */
+    const activeIndex = () => {
+        if (ctx.staticMode && ctx.staticLineIndex !== null) return ctx.staticLineIndex;
+        const host = ctx.lines;
+        const index = ctx.getLineIndex();
+        if (Array.isArray(host) && host.length > 0) return index;
+        // 没有宿主歌词：用示例行的时间轴定位（按歌词时钟），循环播放。
+        const demo = DEMO_LINES_AS_LINES();
+        if (demo.length === 0) return 0;
+        const total = demo[demo.length - 1].endTime || 1;
+        const time = ((ctx.lyricTime.get() % total) + total) % total;
+        const found = demo.findIndex((line) => time >= line.startTime && time < line.endTime);
+        return found >= 0 ? found : 0;
+    };
+
+    /** 清空所有行。 */
+    function clearRows() {
+        for (const key of ALL_ROWS) {
+            boxes[key].replaceChildren();
+            boxes[key].style.opacity = '0';
+        }
+        state = {
+            unitCount: 0, units: [],
+            spans: { romaji: [], kana: [], jp: [], cn: [] },
+            phases: { romaji: [], kana: [], jp: [], cn: [] },
+            spanUnit: { romaji: null, kana: null, jp: null, cn: null },
+            colOfUnit: { romaji: null, kana: null, jp: null, cn: null },
+        };
+        links = [];
+    }
+
+    /**
+     * 重建当前行：DOM + 行布局 + 连线端点。
+     * 降级（没有 AI 注解、宿主也没有逐词注音）时，罗马音行与中文行改成整行文案，
+     * 连线从每个词扇形连到整行中心——这正是"多对一"的样子。
+     */
+    function renderLine(index) {
+        const lines = view();
+        const line = index >= 0 && index < lines.length ? lines[index] : null;
+        clearRows();
+        renderedKey = `line:${index}`;
+        // 记住这次重建时的显示状态：免得 onChange 因为"状态没同步"反复重建。
+        renderedShowText = ctx.getDisplay().showText !== false;
+        // showText 为 false 时整层隐藏：宿主在设置弹窗盖住播放页等情形要求不画歌词字。
+        root.style.visibility = renderedShowText ? 'visible' : 'hidden';
+        if (!line) return;
+        // 宿主在某些情形（设置弹窗盖住播放页、播放页不可见）要求模组不画歌词字。
+        if (!renderedShowText) return;
+
+        const units = buildUnits(line, folium.lyrics, annotationOf(line));
+        if (units.length === 0) return;
+
+        const theme = ctx.getTheme();
+        const display = ctx.getDisplay();
+        const scale = display.lyricsFontScale;
+        const fontFamily = folium.theme.resolveFontStack(theme);
+        const translationFamily = folium.theme.resolveTranslationFontStack(theme);
+        const weight = folium.theme.resolveFontWeight(theme, 600);
+        const annotated = hasAnnotations(units);
+
+        const makeSpan = (text, kind) => {
+            const span = document.createElement('span');
+            span.textContent = text;
+            // 用 flex 项而不是 inline-block：三行用同一套「每词等分」的列宽，
+            // 词中心才会竖直对齐。否则各行字号不同（罗马音 0.6×、中文 0.78×），
+            // 浏览器各自居中会让词中心错开，连线变成斜的。
+            span.style.cssText = 'display:flex;align-items:center;justify-content:center;padding:0 0.1em;transition:none;min-width:0;';
+            span.style.flex = '1 1 0';
+            span.style.fontFamily = kind === 'cn' ? translationFamily : fontFamily;
+            span.style.fontSize = `${BASE_FONT * scale * (kind === 'romaji' ? 0.6 : kind === 'cn' ? 0.78 : 1)}px`;
+            span.style.fontWeight = String(kind === 'kana' || kind === 'jp' ? weight : Math.max(300, weight - 100));
+            return span;
+        };
+
+        const put = (key, spans) => {
+            state.spans[key] = spans;
+            // 三行用同一套列模板（每词等宽一列），词中心才会竖直对齐：
+            // 各行字号不同（罗马音 0.6×、中文 0.78×、假名 1×），若各自按内容居中，
+            // 词中心会错开，连线就变成斜的。
+            boxes[key].style.display = 'grid';
+            boxes[key].style.gridTemplateColumns = `repeat(${spans.length}, 1fr)`;
+            boxes[key].style.justifyContent = 'center';
+            for (const span of spans) boxes[key].appendChild(span);
+            boxes[key].style.opacity = '1';
+        };
+
+        // 假名行按日文语序排（降级时 kana 就是原文或宿主 ruby）。
+        put('kana', units.map((unit) => makeSpan(unit.kana, 'kana')));
+        // 这三行的 spans[i] 对应 units[i]，映射是恒等的。
+        state.spanUnit = { kana: units.map((_, i) => i), jp: null, romaji: null, cn: null };
+
+        if (activeRows.includes('jp')) {
+            put('jp', units.map((unit) => makeSpan(unit.jp, 'jp')));
+            state.spanUnit.jp = units.map((_, i) => i);
+        }
+
+        if (annotated) {
+            put('romaji', units.map((unit) => makeSpan(unit.romaji, 'romaji')));
+            state.spanUnit.romaji = units.map((_, i) => i);
+
+            // 中文行按 order 独立排序：日语主宾谓、中文主谓宾，语序本来就不同。
+            // 排序后中文行里第 j 个 span 对应 units[cnUnitOrder[j]]，连线据此交叉。
+            const cnUnitOrder = units
+                .map((unit, i) => ({ i, order: Number(unit.order) || i + 1 }))
+                .sort((a, b) => (a.order - b.order) || (a.i - b.i))
+                .map((entry) => entry.i);
+            put('cn', cnUnitOrder.map((i) => makeSpan(units[i].cn, 'cn')));
+            state.spanUnit.cn = cnUnitOrder;
+        } else {
+            // 降级：整行文案只建一个节点，居中显示；每个词的连线都扇向这一个终点。
+            // 不能把同一个节点 append 多次——appendChild 对已挂载节点是"移动"，
+            // 盒子里只会剩一个，连线长度会变成 0。
+            const romajiSpan = makeSpan(line.romanization || '', 'romaji');
+            boxes.romaji.appendChild(romajiSpan);
+            boxes.romaji.style.opacity = '1';
+            state.spans.romaji = units.map(() => romajiSpan);
+            state.spanUnit.romaji = units.map(() => 0);
+
+            const cnSpan = makeSpan(line.translation || '', 'cn');
+            boxes.cn.appendChild(cnSpan);
+            boxes.cn.style.opacity = '1';
+            state.spans.cn = units.map(() => cnSpan);
+            state.spanUnit.cn = units.map(() => 0);
+        }
+
+        state.unitCount = units.length;
+        state.units = units;
+        // 换行后旧的档位缓存失效，否则第一帧不会给新词上色。
+        state.phases = { romaji: [], kana: [], jp: [], cn: [] };
+
+        layoutRows();
+        rebuildLinks();
+        // grid 列模板刚设上，浏览器这一帧还没排版完，量到的可能是旧尺寸。
+        // 排到下一帧再量一次，确保连线端点是真实布局位置。
+        pendingRelink = true;
+        renderedTheme = [
+            fontFamily,
+            translationFamily,
+            weight,
+            scale,
+        ].join('|');
+        renderedColors = colorKey();
+        renderedShowText = ctx.getDisplay().showText !== false;
+    }
+
+    /** 按行数设置纵向分配条带。 */
+    function layoutRows() {
+        const height = size.height || root.clientHeight || 1;
+        const weights = activeRows.map((key) => ROW_WEIGHT[key] ?? 1);
+        const sum = weights.reduce((a, b) => a + b, 0) || 1;
+        // 字号放大到 52 之后，三/四行分到的留白也放宽一点，免得挤在一起。
+        const band = height * 0.82;
+        let top = (height - band) / 2;
+        activeRows.forEach((key, index) => {
+            const h = (band * weights[index]) / sum;
+            boxes[key].style.top = `${top}px`;
+            boxes[key].style.height = `${h}px`;
+            top += h;
+        });
+        for (const key of ALL_ROWS) {
+            if (!activeRows.includes(key)) boxes[key].style.opacity = '0';
+        }
+    }
+
+    /** 量每个单元在各行的视觉中心，生成相邻行之间的连线。 */
+    /**
+     * 量各行的 span 位置，再按「同一个词」连相邻两行。
+     *
+     * 各行的列顺序不一定相同：日语是主宾谓、中文是主谓宾，中文行按 `order`
+     * 重排过。所以不能按列序号直接连，而要按"这个 span 属于哪个词"配对——
+     * 配对后连线允许交叉，这正是语序差异该有的样子。
+     */
+    function rebuildLinks() {
+        links = [];
+        if (state.unitCount === 0) return;
+        const base = root.getBoundingClientRect();
+        if (!base.width) return;
+
+        // 先量出每行每个 span 的中心（行内列序号 → 坐标）。
+        /** @type {Record<string, {x:number,y:number}[]>} */
+        const rowPoints = {};
+        for (const key of activeRows) {
+            const spans = state.spans[key] || [];
+            /** @type {{x:number,y:number}[]} */
+            const points = [];
+            for (const span of spans) {
+                const rect = span.getBoundingClientRect();
+                points.push({
+                    x: rect.left + rect.width / 2 - base.left,
+                    y: rect.top + rect.height / 2 - base.top,
+                    empty: rect.width === 0 && rect.height === 0,
+                });
+            }
+            rowPoints[key] = points;
+        }
+
+        // 每个词在每一行里位于哪一列：spanUnit[key][列号] = 词号。
+        // 反过来建「词号 → 列号」，才能按词连线。
+        for (const key of activeRows) {
+            const spans = state.spans[key] || [];
+            const map = state.spanUnit?.[key];
+            // 把该行里各列归到词号；空文本的 span 不参与连线端点。
+            const colOfUnit = new Map();
+            if (Array.isArray(map) && map.length === spans.length) {
+                map.forEach((unitIndex, col) => {
+                    if (!colOfUnit.has(unitIndex)) colOfUnit.set(unitIndex, col);
+                });
+            }
+            state.colOfUnit = state.colOfUnit || {};
+            state.colOfUnit[key] = colOfUnit;
+        }
+
+        const rowsInOrder = activeRows;
+        for (let r = 0; r < rowsInOrder.length - 1; r += 1) {
+            const topKey = rowsInOrder[r];
+            const bottomKey = rowsInOrder[r + 1];
+            const topPoints = rowPoints[topKey] || [];
+            const bottomPoints = rowPoints[bottomKey] || [];
+            const topCols = state.colOfUnit?.[topKey];
+            const bottomCols = state.colOfUnit?.[bottomKey];
+            if (!topCols || !bottomCols) continue;
+
+            // 只对两个行里都存在的词连线（降级时整行节点也被 colOfUnit 归到 0 号词，
+            // 其余词会在下面单独补扇形）。
+            for (let unitIndex = 0; unitIndex < state.unitCount; unitIndex += 1) {
+                const a = topCols.get(unitIndex);
+                const b = bottomCols.get(unitIndex);
+                const pa = a === undefined ? null : topPoints[a];
+                const pb = b === undefined ? null : bottomPoints[b];
+                if (!pa || !pb || pa.empty || pb.empty) continue;
+                links.push({ x1: pa.x, y1: pa.y, x2: pb.x, y2: pb.y, unitIndex });
+            }
+
+            // 降级：下面那行是"整行一个节点"，给没有连上的词补一条扇形线到它。
+            const bottomWhole = (state.spans[bottomKey]?.length === 1) && bottomPoints.length === 1;
+            const topWhole = (state.spans[topKey]?.length === 1) && topPoints.length === 1;
+            if (bottomWhole) {
+                const target = bottomPoints[0];
+                if (target && !target.empty) {
+                    for (let unitIndex = 0; unitIndex < state.unitCount; unitIndex += 1) {
+                        const a = topCols.get(unitIndex);
+                        const pa = a === undefined ? null : topPoints[a];
+                        if (!pa || pa.empty) continue;
+                        if (links.some((l) => l.unitIndex === unitIndex && l.x2 === target.x && l.y2 === target.y)) continue;
+                        links.push({ x1: pa.x, y1: pa.y, x2: target.x, y2: target.y, unitIndex });
+                    }
+                }
+            }
+            if (topWhole) {
+                const source = topPoints[0];
+                if (source && !source.empty) {
+                    for (let unitIndex = 0; unitIndex < state.unitCount; unitIndex += 1) {
+                        const b = bottomCols.get(unitIndex);
+                        const pb = b === undefined ? null : bottomPoints[b];
+                        if (!pb || pb.empty) continue;
+                        if (links.some((l) => l.unitIndex === unitIndex && l.x1 === source.x && l.y1 === source.y)) continue;
+                        links.push({ x1: source.x, y1: source.y, x2: pb.x, y2: pb.y, unitIndex });
+                    }
+                }
+            }
+        }
+    }
+
+    /** 逐帧：画光束并把词点亮。 */
+    function paint() {
+        if (!painter) return;
+        const time = ctx.lyricTime.get();
+        // 尺寸来自 onResize 报告的值；不在每帧回读 clientWidth/Height
+        // （那会强制同步布局，与上一帧刚写过的样式互相拖累）。
+        const width = size.width || 1;
+        const height = size.height || 1;
+        const dpr = window.devicePixelRatio || 1;
+        const pixelWidth = Math.max(1, Math.round(width * dpr));
+        const pixelHeight = Math.max(1, Math.round(height * dpr));
+        if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+            canvas.width = pixelWidth;
+            canvas.height = pixelHeight;
+        }
+        painter.setTransform(dpr, 0, 0, dpr, 0, 0);
+        painter.clearRect(0, 0, width, height);
+
+        const theme = ctx.getTheme();
+        for (const link of links) {
+            const unit = state.units[link.unitIndex];
+            if (!unit) continue;
+            const progress = unitProgress(unit, time);
+            painter.save();
+            if (progress <= 0) {
+                painter.globalAlpha = ALPHA_FUTURE;
+                painter.strokeStyle = theme.secondaryColor;
+                painter.lineWidth = 1.2;
+            } else if (progress >= 1) {
+                painter.globalAlpha = ALPHA_PAST;
+                painter.strokeStyle = theme.secondaryColor;
+                painter.lineWidth = 1.4;
+            } else {
+                // 正在唱：流动的渐变光带。
+                painter.globalAlpha = 0.55 + 0.45 * Math.sin(Math.PI * progress);
+                const gradient = painter.createLinearGradient(link.x1, link.y1, link.x2, link.y2);
+                gradient.addColorStop(0, theme.accentColor);
+                gradient.addColorStop(0.5, theme.primaryColor);
+                gradient.addColorStop(1, theme.accentColor);
+                painter.strokeStyle = gradient;
+                painter.lineWidth = 2.4;
+                painter.shadowColor = theme.accentColor;
+                painter.shadowBlur = 12;
+            }
+            painter.beginPath();
+            painter.moveTo(link.x1, link.y1);
+            painter.lineTo(link.x2, link.y2);
+            painter.stroke();
+            painter.restore();
+        }
+
+        // 词的明暗：只在"档位跨变"时写 DOM（未唱 / 正在唱 / 唱完），不是每帧写样式。
+        // 每帧都写 style.color/opacity/textShadow 会触发逐帧文字重绘，代价远高于 Canvas。
+        for (const key of activeRows) {
+            const spans = state.spans[key] ?? [];
+            const phases = state.phases[key] || (state.phases[key] = []);
+            for (let index = 0; index < spans.length; index += 1) {
+                const span = spans[index];
+                // 这一列属于哪个词：中文行按 order 重排过，列号 ≠ 词号。
+                const map = state.spanUnit?.[key];
+                const unitIndex = Array.isArray(map) && map.length === spans.length ? map[index] : index;
+                const unit = state.units[unitIndex];
+                if (!unit) continue;
+                const progress = unitProgress(unit, time);
+                // 0 = 未唱，1 = 正在唱，2 = 唱完
+                const phase = progress <= 0 ? 0 : progress >= 1 ? 2 : 1;
+                if (phases[index] === phase) continue;
+                phases[index] = phase;
+                if (phase === 0) {
+                    span.style.color = theme.secondaryColor;
+                    span.style.opacity = '0.4';
+                    span.style.textShadow = 'none';
+                } else if (phase === 2) {
+                    span.style.color = key === 'cn' ? theme.primaryColor : theme.accentColor;
+                    span.style.opacity = '0.85';
+                    span.style.textShadow = 'none';
+                } else {
+                    span.style.color = theme.accentColor;
+                    span.style.opacity = '1';
+                    // 发光强度只在进入"正在唱"时定一次，避免每帧改 textShadow。
+                    span.style.textShadow = `0 0 16px ${theme.accentColor}`;
+                }
+            }
+        }
+    }
+
+    /** 一帧：必要时重建行，然后重画。 */
+    function tick() {
+        // 行数检查放在暂停判断之前：暂停时用户改三/四行也要立刻生效。
+        const wanted = clampRows(readRows());
+        if (wanted !== rows) {
+            rows = wanted;
+            activeRows = rows === 4 ? ROWS_4 : ROWS_3;
+            renderLine(activeIndex());
+            renderedTime = Number.NaN;
+            // 暂停时也要把新行画出来，否则新 span 没有任何颜色（默认黑字）。
+            needsPaint = true;
+            paint();
+        }
+        if (ctx.isPaused()) {
+            if (pendingRelink) {
+                pendingRelink = false;
+                rebuildLinks();
+                paint();
+            }
+            return;
+        }
+        if (pendingRelink) {
+            pendingRelink = false;
+            rebuildLinks();
+            needsPaint = true;
+        }
+        const index = activeIndex();
+        const key = `line:${index}`;
+        if (key !== renderedKey) {
+            renderLine(index);
+            needsPaint = true;
+        }
+
+        const time = ctx.lyricTime.get();
+        if (time === renderedTime && !needsPaint) return;
+        paint();
+        renderedTime = time;
+        needsPaint = false;
+    }
+
+    const onResize = (next) => {
+        size = { width: next.width, height: next.height };
+        layoutRows();
+        rebuildLinks();
+        needsPaint = true;
+        if (ctx.isPaused()) paint();
+    };
+
+    // 初次挂载
+    size = { width: root.clientWidth || 0, height: root.clientHeight || 0 };
+    renderLine(activeIndex());
+    paint();
+
+    ctx.onResize(onResize);
+    /** 主题里影响 DOM 的部分（字体栈、字重、字号比例）；变了才需要重建文本节点。 */
+    const themeSignature = () => {
+        const theme = ctx.getTheme();
+        return [
+            folium.theme.resolveFontStack(theme),
+            folium.theme.resolveTranslationFontStack(theme),
+            folium.theme.resolveFontWeight(theme, 600),
+            ctx.getDisplay().lyricsFontScale,
+        ].join('|');
+    };
+
+    /** 影响文字颜色的三色；变了清档位缓存重涂，不必重建 DOM。 */
+    function colorKey() {
+        const theme = ctx.getTheme();
+        return `${theme.primaryColor}|${theme.accentColor}|${theme.secondaryColor}`;
+    }
+
+    ctx.onChange(() => {
+        const index = activeIndex();
+        const signature = themeSignature();
+        const rowCount = clampRows(readRows());
+        // 需要重建的条件：换行、换行数、字体/字号变了。
+        if (`line:${index}` !== renderedKey || rowCount !== rows || signature !== renderedTheme) {
+            rows = rowCount;
+            activeRows = rows === 4 ? ROWS_4 : ROWS_3;
+            renderLine(index);
+            renderedTheme = signature;
+        } else {
+            layoutRows();
+        }
+        // 颜色变化不在 themeSignature 里（那会整行重建 DOM），但要清掉档位缓存，
+        // 让 paint 重新上色；否则换主题/日夜切换后文字会一直是旧配色。
+        const colorSignature = colorKey();
+        if (colorSignature !== renderedColors) {
+            renderedColors = colorSignature;
+            state.phases = { romaji: [], kana: [], jp: [], cn: [] };
+        }
+        // showText 变化也要走一次重建：关掉时清空文字，恢复时重新画出来。
+        const wantedText = ctx.getDisplay().showText !== false;
+        if (wantedText !== renderedShowText) {
+            renderedShowText = wantedText;
+            renderedKey = '';
+            renderLine(index);
+        }
+        needsPaint = true;
+        paint();
+    });
+    ctx.onFrame(tick);
+    ctx.onDispose(() => {
+        root.remove();
+    });
+
+    // 注解异步到达后由 client 调用：强制重建当前行，让三行立刻出现。
+    return {
+        invalidateAnnotations() {
+            renderedKey = '';
+            renderLine(activeIndex());
+            needsPaint = true;
+            paint();
+        },
+    };
+}
