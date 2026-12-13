@@ -6,10 +6,14 @@
 // 换行数、改设置时重建；不自开 requestAnimationFrame，用 ctx.onFrame。
 
 import { buildUnits, hasAnnotations, unitProgress } from './align.mjs';
+import { detectScript } from './annotate.mjs';
 import { demoAsLines, demoAnnotationAt } from './demo.mjs';
 
 const ROWS_3 = ['romaji', 'kana', 'cn'];
 const ROWS_4 = ['romaji', 'kana', 'jp', 'cn'];
+// 韩文/拉丁语系歌词：没有读音标注体系（假名行/罗马音行只会重复原文或出现
+// 伪注音），只画原文 + 中文两行。
+const ROWS_2 = ['jp', 'cn'];
 const ALL_ROWS = ROWS_4;
 
 /** 每行相对高度。 */
@@ -27,7 +31,7 @@ const ALPHA_PAST = 0.26;
  * 含平假名/片假名/汉字/拉丁字母——即"真的能读"的字符。
  * 纯标点行（「......」「ーーー」「♪」）不含这些，画成胶囊而不是文字。
  */
-const READABLE_JP = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}A-Za-z]/u;
+const READABLE_JP = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Hangul}A-Za-z]/u;
 
 /**
  * 默认外观/动画参数。
@@ -189,7 +193,19 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
     }
 
     let rows = clampRows(initialRows);
-    let activeRows = rows === 4 ? ROWS_4 : ROWS_3;
+    let activeRows = rowsFor(rows, null);
+
+    /**
+     * 这一行用哪几行显示。韩文/拉丁歌词没有读音标注体系（实测模型会把
+     * 「I will find you」音译成假名、把韩文硬编成假名），只画原文 + 中文
+     * 两行；日文/纯汉字/判不出时按用户选的三/四行。
+     * @param {number} rowCount 用户选的行数（3 或 4）
+     * @param {string | null} script 当前行语种（detectScript 结果；null = 还没判，用行数）
+     */
+    function rowsFor(rowCount, script) {
+        if (script === 'ko' || script === 'latin') return ROWS_2;
+        return rowCount === 4 ? ROWS_4 : ROWS_3;
+    }
     let size = { width: 0, height: 0 };
 
     /** @type {{ unitCount: number, units: any[], spans: Record<string, HTMLElement[]> }} */
@@ -325,6 +341,9 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         const units = built.units;
         if (units.length === 0) return;
         pelletSpan = { start: 0, end: 0 };
+
+        // 语种决定行布局：韩文/拉丁只画原文 + 中文两行（没有读音标注体系）。
+        activeRows = rowsFor(rows, detectScript(line.fullText));
 
         const theme = ctx.getTheme();
         const display = ctx.getDisplay();
@@ -813,7 +832,9 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
             if (!unit) continue;
             const progress = unitProgress(unit, time);
             if (progress > 0 && progress < 1) {
-                const span = state.spans.kana?.[index];
+                // ROWS_2（韩文/拉丁）没有假名行：焦点词从原文行取
+                // （审查 m1——layoutRows 已把 kana 的 spans 清空）。
+                const span = state.spans.kana?.[index] || state.spans.jp?.[index];
                 if (!span) continue;
                 const rect = span.getBoundingClientRect();
                 const base = stack.getBoundingClientRect();
@@ -967,7 +988,7 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         const wanted = clampRows(readRows());
         if (wanted !== rows) {
             rows = wanted;
-            activeRows = rows === 4 ? ROWS_4 : ROWS_3;
+            activeRows = rowsFor(rows, null);
             renderLine(activeIndex());
             renderedTime = Number.NaN;
             // 暂停时也要把新行画出来，否则新 span 没有任何颜色（默认黑字）。
@@ -1048,7 +1069,7 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         // 需要重建的条件：换行、换行数、字体/字号变了、外观设置变了。
         if (`line:${index}` !== renderedKey || rowCount !== rows || signature !== renderedTheme || tuningChanged) {
             rows = rowCount;
-            activeRows = rows === 4 ? ROWS_4 : ROWS_3;
+            activeRows = rowsFor(rows, null);
             renderLine(index);
             renderedTheme = signature;
         } else {

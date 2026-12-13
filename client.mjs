@@ -7,7 +7,7 @@
 // 并把整句中文切成与词数相等的片段。结果按歌曲缓存到 localStorage。
 // 不用 lyrics.transform、不改宿主歌词，避免歌词重挂载。
 
-import { annotateSong, readCachedTable } from './annotate.mjs';
+import { annotateSong, readCachedTable, songCacheKey } from './annotate.mjs';
 import { rubyTokensOf } from './align.mjs';
 import { mountKotonoha } from './stage.mjs';
 
@@ -17,6 +17,8 @@ const SETTING_ROWS = 'rows';
 const SETTING_MODEL = 'model';
 /** API key 的 secret 键名。 */
 const SECRET_KEY = 'apiKey';
+/** 预热开关的设置键名。 */
+const SETTING_PREFETCH = 'prefetchNext';
 
 /**
  * 宿主是否支持 secret 字段。
@@ -312,6 +314,20 @@ export default function activate(folium) {
         },
     ];
 
+    // 预热开关挂在 visualizer 设置上（与模型名同行）：预热读的是
+    // ctx.getSettings()（visualizer scope），settingsSections 是另一个存储
+    // scope（`settings:<id>`），放那边读不到——审查 M1 确认的死设置。
+    visualizerSettings.push({
+        key: SETTING_PREFETCH,
+        type: 'boolean',
+        label: { 'zh-CN': '预热下一首', en: 'Prefetch next song' },
+        description: {
+            'zh-CN': '当前歌注解完成后，提前拉取播放队列里下一首的歌词并注解缓存；切歌时秒出三行。会额外消耗一次歌词读取额度（每首歌至多一次）。',
+            en: 'After the current song is annotated, fetch and annotate the next queued song ahead of time, so switching songs shows lyrics instantly. Costs one extra lyrics read per song at most.',
+        },
+        defaultValue: true,
+    });
+
     // 设置区：API key 只能放在这里（secret 字段只允许出现在设置分区）。
     const sectionSettings = [];
     if (supportsSecret(folium)) {
@@ -373,6 +389,17 @@ export default function activate(folium) {
         placeholder: '',
         defaultValue: '',
     });
+    sectionSettings.push({
+        key: 'diagGrade',
+        type: 'text',
+        label: { 'zh-CN': '演出评级', en: 'Show grade' },
+        description: {
+            'zh-CN': '只读：按时间戳粒度、译文覆盖、注解成功率、原文形态加权打分。满血 = 模组能完整演出；丝血 = 歌词原料决定了效果上限，不是模组的锅。',
+            en: 'Read-only: weighted score of word timing, translation coverage, annotation success and lyric form. 满血 = full show; 丝血 = the lyric material caps the result, not the mod.',
+        },
+        placeholder: '',
+        defaultValue: '',
+    });
 
     settingsHandle = folium.registries.settingsSections.register({
         id: 'service',
@@ -418,6 +445,17 @@ export default function activate(folium) {
         const lyricLines = hostLines.filter((line) => String(line?.fullText ?? '').trim());
         const total = lyricLines.length || 1;
 
+        // 纯音乐不参与评级：原料为零，评分没有意义（审查 C1——这里的 return
+        // 必须在写 diagGrade 之前拦住，否则「不评级」会被下面的计算覆盖回
+        // 一个 35 分的「丝血」）。
+        if (isPureMusicSong(hostLines)) {
+            try {
+                settingsHandle.settings.set({ diagGrade: '纯音乐（不评级）' });
+            } catch {
+                // 只读展示失败不影响渲染。
+            }
+        }
+
         // 逐词时间戳：看每行 words 的平均字数。宿主要么给整行一个 word，
         // 要么给逐字/逐音拍，要么给文节，三种都遇到过。
         let wordTotal = 0;
@@ -451,11 +489,60 @@ export default function activate(folium) {
         ).length;
         const annotated = Object.keys(annotationTable).length;
 
+        // 演出评级：四个因素加权（40/25/20/15）。权重反映对观感的实际影响：
+        // 时间戳决定高亮贴不贴得住（数据源定死，无解），译文决定中文行有没有
+        // 内容，注解成功率是模组自己的活，原文形态影响假名行是否有意义。
+        /** @type {{ label: string, lost: number }[]>} */
+        const losses = [];
+        let timingScore;
+        if (maxWords <= 1) {
+            timingScore = 0;
+            losses.push({ label: '整行时间戳', lost: 40 });
+        } else if (charsPerWord <= 1.6) {
+            timingScore = 40;
+        } else {
+            timingScore = 30;
+            losses.push({ label: '时间戳是逐词（非逐音拍）', lost: 10 });
+        }
+        const translationRatio = withTranslation / total;
+        const translationScore = Math.round(translationRatio * 25);
+        if (translationRatio < 0.9) {
+            losses.push({ label: `译文只有 ${Math.round(translationRatio * 100)}%`, lost: 25 - translationScore });
+        }
+        const annotationRatio = annotatable > 0 ? annotated / annotatable : 1;
+        const annotationScore = Math.round(annotationRatio * 20);
+        if (annotationRatio < 0.9) {
+            losses.push({ label: `注解成功率 ${Math.round(annotationRatio * 100)}%`, lost: 20 - annotationScore });
+        }
+        // 原文形态：全假名行占比过高时假名行与原文行重合，视觉上少一行；
+        // 纯拉丁/纯谚文行虽已切两行显示，注音行同样无意义。
+        let hanFree = 0;
+        let readableRows = 0;
+        for (const line of lyricLines) {
+            const text = String(line?.fullText ?? '');
+            if (!/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Hangul}A-Za-z]/u.test(text.replace(/[ー・]/gu, ''))) continue;
+            readableRows += 1;
+            if (!/\p{Script=Han}/u.test(text)) hanFree += 1;
+        }
+        const formScore = readableRows > 0 && hanFree / readableRows > 0.5 ? 5 : 15;
+        if (formScore < 15) {
+            losses.push({ label: '原文几乎无汉字（注音行意义有限）', lost: 10 });
+        }
+        const score = timingScore + translationScore + annotationScore + formScore;
+        const grade = score >= 85 ? '满血' : score >= 60 ? '普通' : '丝血';
+        const lossText = losses
+            .sort((a, b) => b.lost - a.lost)
+            .slice(0, 2)
+            .map((loss) => `${loss.label} -${loss.lost}`)
+            .join(' · ');
+        const diagGrade = `${grade}（${score} 分）${lossText ? ` · 失分：${lossText}` : ''}`;
+
         try {
             settingsHandle.settings.set({
                 diagTiming: timing,
                 diagMaterial: `译文 ${withTranslation}/${total} 行 · 宿主假名 ${withRuby}/${total} 行`,
                 diagCoverage: `${annotated}/${annotatable || 0} 行已注解`,
+                diagGrade,
             });
         } catch {
             // 只读展示失败不影响渲染。
@@ -468,7 +555,7 @@ export default function activate(folium) {
      */
     function isAnnotatableForDiagnostics(text, translation) {
         if (!text.trim() || !translation.trim()) return false;
-        return /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}A-Za-z]/u.test(
+        return /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Hangul}A-Za-z]/u.test(
             text.replace(/[ー・]/gu, ''),
         );
     }
@@ -503,6 +590,8 @@ export default function activate(folium) {
             refreshStatus();
             refreshDiagnostics(hostLines);
             notifyChange();
+            // 缓存命中同样是「当前歌已就绪」：也排一次预热（幂等，已预热会跳过）。
+            schedulePrefetch(() => ctxSettingsSnapshot()).catch(() => {});
             return;
         }
 
@@ -554,6 +643,8 @@ export default function activate(folium) {
             }
             refreshDiagnostics(hostLines);
             notifyChange();
+            // 当前歌注解完成：顺势预热下一首（纯音乐/失败不预热）。
+            if (ok) schedulePrefetch(() => ctxSettingsSnapshot()).catch(() => {});
         } catch {
             cacheState = 'unavailable';
             failedSongs.set(songKey, fingerprint);
@@ -561,6 +652,13 @@ export default function activate(folium) {
             if (annotating === songKey) annotating = '';
             refreshStatus();
         }
+    };
+
+    /** ensureAnnotations 拿不到 mount ctx，预热开关读最近一次缓存的设置快照。 */
+    let ctxSettingsSnapshot = () => ({});
+    /** mount 时把 ctx.getSettings 交出来，供预热开关读取。 */
+    const bindSettingsReader = (readSettings) => {
+        ctxSettingsSnapshot = readSettings;
     };
 
     /**
@@ -576,6 +674,121 @@ export default function activate(folium) {
         );
     }
 
+    // ---- 预热下一首 ------------------------------------------------------
+    // 当前歌注解就绪后，把播放队列里下一首的歌词提前拉下来注解并写缓存，
+    // 用户切歌时 ensureAnnotations 直接命中缓存，秒出三行。全部只读接口
+    // （getQueue / omni.getLyrics），不加权限；失败静默放弃，不影响显示。
+
+    /** 预热代次：换歌时 +1，正在跑的预热循环发现代次不匹配就中止。 */
+    let prefetchToken = 0;
+    /** 正在预热的那首歌键；防止同一首反复预热。 */
+    let prefetchingKey = '';
+
+    /**
+     * 读一个布尔设置（visualizer 设置上）；缺省 true。
+     * @param {() => any} readSettings
+     */
+    const prefetchEnabled = (readSettings) => {
+        try {
+            const value = readSettings()?.[SETTING_PREFETCH];
+            return typeof value === 'boolean' ? value : true;
+        } catch {
+            return true;
+        }
+    };
+
+    /**
+     * 安排一次预热：当前歌就绪后调用。排队下一首 → 拉歌词 → 未缓存则注解。
+     * @param {() => any} readSettings 从 mount ctx 读设置
+     */
+    const schedulePrefetch = async (readSettings) => {
+        if (!prefetchEnabled(readSettings)) return;
+        const token = prefetchToken;
+        if (!supportsQueue(folium) || !supportsOmni(folium)) return;
+        try {
+            const loop = folium.playback.getLoopMode();
+            // 单曲循环：下一首还是这一首，预热没有意义。
+            if (loop === 'one') return;
+            const queue = folium.playback.getQueue({ limit: 4 });
+            const items = Array.isArray(queue?.items) ? queue.items : [];
+            const next = queue?.currentIndex >= 0 ? items.find((item) => item.index === queue.currentIndex + 1) : null;
+            const nextSong = next?.song ?? null;
+            if (!nextSong?.ref) return; // 本地歌 / 队列尾
+            const nextKey = nextSong.id || nextSong.title || '';
+            if (!nextKey || nextKey === lastSongKey || prefetchingKey === nextKey) return;
+            // 失败过的歌不再预热（审查 M2）：否则队列里有一首注定失败的歌时，
+            // 每次换歌都会对它重跑整首注解，白烧 API 配额。
+            if (failedSongs.has(nextKey)) return;
+            // 记下这是自己设置的护栏：finally 只清自己的（审查 m2——换歌后
+            // 新预热已设了新 key，旧 run 的 finally 不能把它抹掉）。
+            const mine = nextKey;
+            prefetchingKey = mine;
+
+            // omni 拉歌词（计入模组限额，一首歌只在这未命中时拉一次）。
+            const lyrics = await folium.omni.getLyrics(nextSong);
+            if (token !== prefetchToken) return;
+            const lines = Array.isArray(lyrics?.lines) ? lyrics.lines : [];
+            const annotatable = lines.filter((line) =>
+                isAnnotatableForDiagnostics(String(line?.fullText ?? ''), String(line?.translation ?? '')),
+            );
+            if (annotatable.length === 0) return;
+
+            // 缓存命中就不发模型请求。
+            const cacheKey = songCacheKey(nextSong, lines);
+            const cached = readCacheByKey(cacheKey);
+            if (cached) return;
+
+            // 走既有 annotateSong：自带缓存写入。onLine 里不刷新 UI（那是
+            // 下一首的事，当前歌的画面不该动），只让缓存逐行落盘。
+            const apiKey = supportsSecret(folium) ? await folium.secrets.get(SECRET_KEY) : null;
+            if (!apiKey) return;
+            await annotateSong({
+                fetchImpl: (url, init) => folium.net.fetch(url, init),
+                credentials: { apiKey, model: modelName() },
+                song: nextSong,
+                lines,
+                rubyOf: (line) => rubyTokensOf(line).map((token2) => token2.ruby).join(''),
+            });
+            // 预热后仍无缓存 = 注解全部失败：记进 failedSongs，下次不再预热它。
+            if (token === prefetchToken && !readCacheByKey(songCacheKey(nextSong, lines))) {
+                failedSongs.set(nextKey, `${nextKey}|${modelName()}`);
+            }
+        } catch {
+            // 预热是纯增强：任何失败（无权限、离线、限额）都静默放弃。
+        } finally {
+            // 只清自己设置的护栏（审查 m2）。
+            if (prefetchingKey === mine) prefetchingKey = '';
+        }
+    };
+
+    /** 宿主是否支持队列 API（1.7+）。 */
+    function supportsQueue(foliumApi) {
+        return typeof foliumApi?.playback?.getQueue === 'function' && typeof foliumApi?.playback?.getLoopMode === 'function';
+    }
+
+    /** 宿主是否支持 omni 只读在线音源（1.7+）。 */
+    function supportsOmni(foliumApi) {
+        return typeof foliumApi?.omni?.getLyrics === 'function';
+    }
+
+    /** 直接按缓存键读注解表（readCachedTable 需要行表重算键，这里省一次）。 */
+    function readCacheByKey(key) {
+        try {
+            const raw = window.localStorage.getItem(key);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            return parsed && parsed.lines ? parsed.lines : null;
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * 缓存键一致性已用真实数据验证（omni 队列歌的 source|id 与宿主播放时
+     * 完全同构），验证写入点已移除。schedulePrefetch 的调用也一并清理，
+     * 这里不再需要占位函数。
+     */
+
     // 换歌 / 歌词载入时准备注解。这些事件只读，改了不影响宿主。
     folium.events.on('lyrics.loaded', (event) => {
         ensureAnnotations(event?.song, event?.lines).catch(() => {});
@@ -586,6 +799,9 @@ export default function activate(folium) {
         lastSongKey = song?.id || song?.title || '';
         annotationTable = {};
         cacheState = 'unknown';
+        // 作废在途预热：新歌的「下一首」是另一首，旧预热继续跑只会浪费请求。
+        prefetchToken += 1;
+        prefetchingKey = '';
         refreshStatus();
         // 诊断行也跟着清空，避免把上一首的原料状态当成这一首的。
         try {
@@ -593,6 +809,7 @@ export default function activate(folium) {
                 diagTiming: '（等歌词载入）',
                 diagMaterial: '（等歌词载入）',
                 diagCoverage: '0/0 行已注解',
+                diagGrade: '（等歌词载入）',
             });
         } catch {
             // 只读展示失败不影响渲染。
@@ -613,6 +830,9 @@ export default function activate(folium) {
             const wanted = String(values[SETTING_MODEL] ?? '').trim();
             if (wanted) modelPreference = wanted;
             const readRows = () => Number(ctx.getSettings()[SETTING_ROWS]) === 4 ? 4 : 3;
+            // 预热开关挂在 visualizer 设置上，ensureAnnotations（事件回调，拿不到
+            // ctx）也要读它：把读取器绑过来，实时反映设置变化。
+            bindSettingsReader(() => ctx.getSettings());
 
             // 这一首歌：有宿主歌词就补一次注解（mount 早于 lyrics.loaded 也没关系）。
             if (ctx.song && ctx.lines?.length) ensureAnnotations(ctx.song, ctx.lines).catch(() => {});
@@ -653,3 +873,4 @@ export default function activate(folium) {
         annotationTable = {};
     };
 }
+

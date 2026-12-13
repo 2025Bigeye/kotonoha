@@ -7,12 +7,52 @@
 // `folium.secrets`（系统凭据库加密，不落进普通设置值）。
 
 const ENDPOINT = 'https://api.deepseek.com/chat/completions';
-// v2：显示单元改为宿主文节分词（词级），词数变了，v1 的缓存不再适用。
-const CACHE_PREFIX = 'kotonoha:ann:v5:';
+// v6：语种检测上线。旧缓存里韩文/英文行的 kana 是伪注音（模型音译）、
+// romaji 行对拉丁语系是原文重复，全部作废重取。
+const CACHE_PREFIX = 'kotonoha:ann:v6:';
 const CACHE_LIMIT = 100;
 
-/** 含平假名/片假名/汉字/拉丁字母——即"真的能读"的字符。 */
-const READABLE = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}A-Za-z]/u;
+/** 含平假名/片假名/汉字/谚文/拉丁字母——即"真的能读"的字符。 */
+const READABLE = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Hangul}A-Za-z]/u;
+
+/**
+ * 按可读字符占比判断一行歌词的语种。
+ *
+ * 返回 'ja'（含假名）、'ko'（谚文为主）、'latin'（拉丁为主）、'han'（纯汉字，
+ * 视作日文歌词处理）、'unknown'（判不出）。混排行（日英混排很常见）按占比
+ * 最大的语种算。
+ *
+ * 韩文与拉丁语系没有「读音标注」体系：假名行/罗马音行对它们没有意义——
+ * 实测模型会把英文「I will find you」音译成「あいうぃる ふぁいんど」、
+ * 把韩文「귓방망이」硬编成「ぐぃっ ばん まん い」。这些语种由渲染层改成
+ * 两行（原文 + 中文），提示词也不再要求假名。
+ * @param {string} text
+ */
+export function detectScript(text) {
+    const source = String(text ?? '');
+    const readable = source.replace(/[ー・\s]/gu, '');
+    let hiragana = 0;
+    let katakana = 0;
+    let han = 0;
+    let hangul = 0;
+    let latin = 0;
+    for (const char of readable) {
+        if (/[\p{Script=Hiragana}]/u.test(char)) hiragana += 1;
+        else if (/[\p{Script=Katakana}]/u.test(char)) katakana += 1;
+        else if (/\p{Script=Han}/u.test(char)) han += 1;
+        else if (/\p{Script=Hangul}/u.test(char)) hangul += 1;
+        else if (/[A-Za-z]/u.test(char)) latin += 1;
+    }
+    const total = hiragana + katakana + han + hangul + latin;
+    if (total === 0) return 'unknown';
+    // 有假名就是日文（假名是日语独有的判别特征，哪怕混着汉字/拉丁）。
+    if (hiragana + katakana > 0) return 'ja';
+    if (hangul / total >= 0.4) return 'ko';
+    if (latin / total >= 0.6) return 'latin';
+    // 剩下的就是纯汉字（或汉字为主）：按日文歌词处理——中文歌词是 han 之外
+    // 的小众场景，且宿主给的译文行模型也能对齐。
+    return 'han';
+}
 
 /**
  * 这行歌词是否值得送 AI。
@@ -131,6 +171,30 @@ export const SYSTEM_PROMPT = [
 ].join('\n');
 
 /**
+ * 非日语语种的系统提示：韩文/拉丁歌词没有读音标注体系——实测让模型给
+ * 「kana」时它会把英文音译成假名、把韩文硬编成假名，全是伪注音。
+ * 这两个语种只做**分词 + 中文对齐**：kana 原样返回，romaji 留空。
+ * 渲染层（stage.mjs）对这两个语种只画两行（原文 + 中文），kana/romaji 行不显示。
+ */
+export const SYSTEM_PROMPT_FOREIGN = [
+    '你是歌词解析器，只输出 JSON，不输出任何解释或代码块标记。',
+    '输入一行歌词（韩文或拉丁字母等非日语语种）与整句中文译文。输出为：',
+    '{"ja":[{"text":"原词","kana":"与 text 完全相同","romaji":""}],"zh":[{"text":"一个中文词组","ja":[该词组对应的词下标]}]}',
+    '规则：',
+    '1. ja 是这句歌词的**按词切分**，每个元素是一个有意义的词或短语。',
+    '   把所有 ja[].text 按顺序拼接，必须与原句完全一致（含标点与空格）。',
+    '   例（英文）：「I will find you in due time」→ I / will / find / you / in / due / time。',
+    '   例（韩文）：「귓방망이를 돌리지 마」→ 귓방망이를 / 돌리지 / 마。',
+    '2. kana **必须与 text 完全相同**（这个语种没有读音标注，不要音译、不要转写、',
+    '   不要翻译成任何其他文字）。',
+    '3. romaji 一律为空字符串。',
+    '4. zh 是译文的中文分词，**数组顺序就是中文语序**，直接按读起来的中文顺序排列。',
+    '   每个词组用 ja 写出它对应哪几个词的下标（从 0 开始，可多个）。',
+    '5. 每个下标最多出现在一个 zh 词组里。没有独立中文意思的虚词可以不被引用。',
+    '6. 把所有 zh 的 text 按数组顺序拼接，应大致等于原译文，不要漏字。',
+].join('\n');
+
+/**
  * 请求一行歌词的注解；「拼回原句不一致」时自动重试一次。
  *
  * 长句最容易整行报废：模型切长句时偶尔漏一个助词或多一个假名，
@@ -160,12 +224,18 @@ async function requestLine(fetchImpl, credentials, payload) {
  * @param {string} retryHint 重试时的额外提示；首次为空串
  */
 async function requestLineOnce(fetchImpl, credentials, payload, retryHint) {
+    // 语种判定：非日语语种换提示词（只做分词 + 中文对齐，不产生伪注音）。
+    // 判不出的语种仍走日语提示词——绝大多数歌词是日文，误伤最小。
+    const script = detectScript(payload.text);
+    const systemPrompt = script === 'ko' || script === 'latin' ? SYSTEM_PROMPT_FOREIGN : SYSTEM_PROMPT;
+    // 韩文/拉丁歌词的 kana 就是原文本身，宿主的日文注音提示只会误导模型。
+    const useKanaHint = script === 'ja' || script === 'han' || script === 'unknown';
     // 不把宿主的切分结果塞给模型：它的粒度不可靠（实测同一份代码有的音源给
     // 文节、有的给单字），给了反而会把模型带偏。只给原句与译文。
     const user = [
         `原句：${payload.text}`,
         `译文：${payload.translation}`,
-        payload.kanaHint ? `宿主注音：${payload.kanaHint}` : '',
+        useKanaHint && payload.kanaHint ? `宿主注音：${payload.kanaHint}` : '',
         retryHint,
     ]
         .filter(Boolean)
@@ -180,7 +250,7 @@ async function requestLineOnce(fetchImpl, credentials, payload, retryHint) {
         body: JSON.stringify({
             model: credentials.model || 'deepseek-chat',
             messages: [
-                { role: 'system', content: SYSTEM_PROMPT },
+                { role: 'system', content: systemPrompt },
                 { role: 'user', content: user },
             ],
             temperature: 0.1,
@@ -218,6 +288,14 @@ async function requestLineOnce(fetchImpl, credentials, payload, retryHint) {
             romaji: speakable ? String(word?.romaji ?? '').replace(/\s+/gu, '') : '',
         };
     });
+    // 非日语语种：不信任模型输出的 kana/romaji——实测它会自作主张音译。
+    // 直接在本地覆盖：kana = 原文（这两个语种没有注音体系），romaji = 空。
+    if (script === 'ko' || script === 'latin') {
+        for (const word of ja) {
+            word.kana = word.text;
+            word.romaji = '';
+        }
+    }
     // 日文词必须能把原句拼回去，否则它对不上这行歌词，时间插值也会整体错位。
     const normalize = (value) => String(value ?? '').replace(/\s/gu, '');
     if (normalize(ja.map((word) => word.text).join('')) !== normalize(payload.text)) {
