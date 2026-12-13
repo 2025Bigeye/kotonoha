@@ -7,3 +7,5 @@ dist/
 Thumbs.db
 .vscode/
 .idea/
+
+.release-notes-*.md
