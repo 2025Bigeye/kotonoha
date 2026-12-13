@@ -195,17 +195,17 @@ export default function activate(folium) {
                 // 模型名在 visualizer 设置上；ensureAnnotations 拿不到 ctx 时用默认值。
                 model: modelName(),
             };
-            const table = await annotateSong({
-                fetchImpl: (url, init) => folium.net.fetch(url, init),
-                credentials,
-                song,
-                lines: hostLines,
-                // 必须和渲染时切词走同一条路径（align.splitWords），否则注解的词数和
-                // 渲染的词数对不上，整行会掉进降级。第二参是**函数**，不是 folium.lyrics 对象。
-                splitter: (line) => splitWords(line, (target) => folium.lyrics.segmentWords(target)),
-                rubyOf: (line) => rubyTokensOf(line).map((token) => token.ruby).join(''),
-            });
-            if (songKey !== lastSongKey) return;
+        const table = await annotateSong({
+            fetchImpl: (url, init) => folium.net.fetch(url, init),
+            credentials,
+            song,
+            lines: hostLines,
+            // 必须和渲染时切词走同一条路径（align.splitWords），否则注解的词数和
+            // 渲染的词数对不上，整行会掉进降级。第二参是**函数**，不是 folium.lyrics 对象。
+            splitter: (line) => splitWords(line, (target) => folium.lyrics.segmentWords(target)),
+            rubyOf: (line) => rubyTokensOf(line).map((token) => token.ruby).join(''),
+        });
+        if (songKey !== lastSongKey) return;
             annotationTable = table;
             const ok = Object.keys(table).length > 0;
             cacheState = ok ? 'cached' : 'unavailable';

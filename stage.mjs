@@ -172,6 +172,8 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
             phases: { romaji: [], kana: [], jp: [], cn: [] },
             spanUnit: { romaji: null, kana: null, jp: null, cn: null },
             colOfUnit: { romaji: null, kana: null, jp: null, cn: null },
+            // 中文行分组（一列 = 一个中文片段，可能对应多个日文词）；降级时为 null。
+            cnGroups: null,
         };
         links = [];
     }
@@ -203,7 +205,8 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         const fontFamily = folium.theme.resolveFontStack(theme);
         const translationFamily = folium.theme.resolveTranslationFontStack(theme);
         const weight = folium.theme.resolveFontWeight(theme, 600);
-        const annotated = hasAnnotations(units);
+        // 传原译文进去：中文覆盖率要按字数算，不能按词数（宿主常按音拍切得很碎）。
+        const annotated = hasAnnotations(units, line.translation);
 
         const makeSpan = (text, kind) => {
             const span = document.createElement('span');
@@ -261,17 +264,46 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
             state.spanUnit.romaji = units.map((_, i) => i);
 
             // 中文行按 order 独立排序：日语主宾谓、中文主谓宾，语序本来就不同。
-            // 排序后中文行里第 j 个 span 对应 units[cnUnitOrder[j]]，连线据此交叉。
-            const cnUnitOrder = units
-                .map((unit, i) => ({ i, order: Number(unit.order) || i + 1 }))
-                .sort((a, b) => (a.order - b.order) || (a.i - b.i))
-                .map((entry) => entry.i);
-            put('cn', cnUnitOrder.map((i) => makeSpan(units[i].cn, 'cn')));
-            state.spanUnit.cn = cnUnitOrder;
+            //
+            // 但**不能**和日文共用一个词一个格子：宿主的日文常细到音拍，
+            // 实测「きっともう何かも考えなくてもいいよ」是 17 个词，其中 11 个
+            // 的中文是空串（助词、语尾）。那些格子有列宽却没字，既把中文撑得
+            // 稀稀拉拉，又把连线引到空白处。所以这里只保留真的有字的片段，
+            // 按 order 排成自己的一串，并记下每个片段来自哪些日文词。
+            /** @type {{ order: number, text: string, unitIndexes: number[] }[]} */
+            const cnGroups = [];
+            units.forEach((unit, index) => {
+                const text = String(unit.cn ?? '').trim();
+                if (!text) return;
+                const order = Number(unit.order) || index + 1;
+                // 同一个 order 视为中文里的一段，多个日文词并进去。
+                const same = cnGroups.find((group) => group.order === order);
+                if (same) {
+                    same.unitIndexes.push(index);
+                    if (!same.text.includes(text)) same.text += text;
+                } else {
+                    cnGroups.push({ order, text, unitIndexes: [index] });
+                }
+            });
+            cnGroups.sort((a, b) => a.order - b.order);
+            state.cnGroups = cnGroups;
+            state.spans.cn = cnGroups.map((group) => makeSpan(group.text, 'cn'));
+            // 每个片段点亮时机取它第一个来源词。
+            state.spanUnit.cn = cnGroups.map((group) => group.unitIndexes[0]);
+            const cnBox = boxes.cn;
+            cnBox.style.display = 'flex';
+            cnBox.style.justifyContent = 'center';
+            cnBox.style.alignItems = 'center';
+            // 不参与父网格的列轨道，用自身间距。
+            cnBox.style.gridTemplateColumns = 'none';
+            cnBox.style.gap = `${Math.round(BASE_FONT * scale * 0.42)}px`;
+            for (const span of state.spans.cn) cnBox.appendChild(span);
         } else {
             // 降级：整行文案只建一个节点，居中显示；每个词的连线都扇向这一个终点。
             // 不能把同一个节点 append 多次——appendChild 对已挂载节点是"移动"，
             // 盒子里只会剩一个，连线长度会变成 0。
+            // 中文分组是注解路径专有的，降级时必须清掉，否则会拿上一次的残留去连线。
+            state.cnGroups = null;
             const romajiSpan = makeSpan(line.romanization || '', 'romaji');
             boxes.romaji.style.display = 'flex';
             boxes.romaji.style.justifyContent = 'center';
@@ -415,7 +447,9 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
                 points.push({
                     x: rect.left + rect.width / 2 - base.left,
                     y: rect.top + rect.height / 2 - base.top,
-                    empty: rect.width === 0 && rect.height === 0,
+                    // 没有文字也算空：中文/罗马音行里有些格子是空串，
+                    // 它们仍有列宽和行高，不排除的话连线会画到没有字的地方。
+                    empty: (rect.width === 0 && rect.height === 0) || !span.textContent.trim(),
                 });
             }
             rowPoints[key] = points;
@@ -428,7 +462,15 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
             const map = state.spanUnit?.[key];
             // 把该行里各列归到词号；空文本的 span 不参与连线端点。
             const colOfUnit = new Map();
-            if (Array.isArray(map) && map.length === spans.length) {
+            if (key === 'cn' && Array.isArray(state.cnGroups)) {
+                // 中文行是被压缩过的：一列 = 一个中文片段，可能对应多个日文词。
+                // 用分组表建映射，同一个片段的所有来源词都指向这一列。
+                state.cnGroups.forEach((group, col) => {
+                    for (const unitIndex of group.unitIndexes) {
+                        if (!colOfUnit.has(unitIndex)) colOfUnit.set(unitIndex, col);
+                    }
+                });
+            } else if (Array.isArray(map) && map.length === spans.length) {
                 map.forEach((unitIndex, col) => {
                     if (!colOfUnit.has(unitIndex)) colOfUnit.set(unitIndex, col);
                 });

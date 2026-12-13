@@ -177,25 +177,49 @@ function parseOrder(value, index) {
 /**
  * 对齐单元里是否真有可用的三行内容。
  *
- * 不能要求每个词都同时有 romaji 和 cn：AI 按约定会给助词/语尾返回空的 cn，
- * 那样整行会被误判成降级。只要"可读音的词"罗马音齐全、且中文覆盖到大多数词
- * 就算有效，缺项的词由渲染层留白。纯标点/空白词（宿主 word 常带尾随空格）
- * 本来就不需要罗马音，不能因为它们把整行判死。
+ * 判定要宽容，否则一整行会因为一个字符被全部丢掉（生产环境真实踩到过）：
+ * 促音「っ/ッ」、长音「ー」、中点「・」、标点与空白本身不承载独立读音，
+ * 模型按惯例不给它们罗马音；旧实现要求"每个可读词都必须有 romaji"，
+ * 结果「きっと」里的「っ」让 17 个词的注解全部作废，整行退回降级。
+ *
+ * 现行规则：
+ * - 只对"真正带读音"的词要求罗马音（排除促音/长音/中点/标点/空白）；
+ * - 允许个别词缺罗马音（模型偶尔漏），覆盖到八成即可；
+ * - 中文按**字数覆盖率**判断，不能按词数：宿主常把日文按音拍切得很碎，
+ *   17 个词里可能只有 6 个带中文，但那 6 段拼起来已经是整句译文
+ *   （「一定/已经/什么/都/不用/思考」），按词数算会被误判。
  * @param {Unit[]} units
+ * @param {string} [translation] 该行原译文，用来判断中文覆盖率
  */
-export function hasAnnotations(units) {
+export function hasAnnotations(units, translation) {
     if (units.length === 0) return false;
-    // 只有含有可读音字符的词才要求罗马音。
-    const speakable = units.filter((unit) => READABLE.test(unit.jp ?? ''));
-    if (speakable.length === 0) return false;
-    if (!speakable.every((unit) => unit.romaji)) return false;
-    // 中文允许个别空串，但至少要覆盖一半的可读词，否则不算"按词切过"。
-    const withCn = speakable.filter((unit) => unit.cn).length;
-    return withCn >= Math.ceil(speakable.length / 2);
+    const needRomaji = units.filter(
+        (unit) => READABLE.test(unit.jp ?? '') && !ROMAJI_LESS.test((unit.jp ?? '').trim()),
+    );
+    if (needRomaji.length === 0) return false;
+    const withRomaji = needRomaji.filter((unit) => unit.romaji).length;
+    // 允许个别遗漏，但不接受大面积缺失——那说明注解根本不是这行词的。
+    if (withRomaji < Math.ceil(needRomaji.length * 0.8)) return false;
+
+    const cnText = units.map((unit) => unit.cn || '').join('');
+    if (!cnText) return false;
+    // 有原译文时按字数覆盖率判断；没有时只要中文片段够两段就算可用。
+    const expected = String(translation ?? '').replace(/\s/gu, '');
+    if (expected) {
+        const got = cnText.replace(/\s/gu, '').length;
+        return got >= expected.length * 0.5;
+    }
+    return units.filter((unit) => unit.cn).length >= 2;
 }
 
 /** 含平假名/片假名/汉字/拉丁字母——即"需要读音"的字符。 */
 const READABLE = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}A-Za-z]/u;
+
+/**
+ * 本身不该单独给罗马音的字符：促音、长音、中点、各类标点与空白。
+ * 它们并进相邻词里读，模型不给 romaji 是正常的。
+ */
+const ROMAJI_LESS = /^[\sっッー・、。，．,.!?！？…‥「」『』（）()［］【】~〜～\-–—:：;；'"“”‘’*＊/／\\|｜]+$/u;
 
 /**
  * 单元的进度 0..1：唱到之前为 0，正在唱为 0..1，唱完为 1。
