@@ -30,6 +30,13 @@ const ALPHA_PAST = 0.26;
 const READABLE_JP = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}A-Za-z]/u;
 
 /**
+ * 词背后那层胶囊的底色：副主题色 + 很低的不透明度。
+ * 要求"尽量透明"，所以只给 14%，换主题时跟着变。
+ * @param {string} color 宿主副主题色
+ */
+const pillBackground = (color) => `color-mix(in srgb, ${color} 14%, transparent)`;
+
+/**
  * 挂载一次。
  * @param {any} folium
  * @param {HTMLElement} container
@@ -231,9 +238,17 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
             span.textContent = text;
             // 三行共用 stack 的同一套列轨道（subgrid），词中心本来就在一条竖线上；
             // 这里只负责把文字放进自己的格子里居中。
-            // 词与词之间的缝由 stack 的 column-gap 统一给，不在这里加 padding，
-            // 否则缝宽会随字号各行不同。
-            span.style.cssText = 'display:flex;align-items:center;justify-content:center;padding:0;transition:none;min-width:0;white-space:pre;';
+            // 词与词之间的缝由 stack 的 column-gap 统一给。
+            //
+            // 每个词背后叠一层很淡的圆角胶囊：跟着宿主副主题色走，
+            // 让"这是一个词"在花哨背景上也能一眼看出来。
+            span.style.cssText = [
+                'display:flex', 'align-items:center', 'justify-content:center',
+                'padding:0.06em 0.26em',
+                'border-radius:999px',
+                `background:${pillBackground(theme.secondaryColor)}`,
+                'transition:none', 'min-width:0', 'white-space:pre',
+            ].join(';');
             span.style.fontFamily = kind === 'cn' ? translationFamily : fontFamily;
             // 三行字号差距收窄：罗马音 0.72、中文 0.86、假名/原文 1。
             // 之前 0.6/0.78 差得太开，看着散；过小也让罗马音难读。
@@ -656,6 +671,9 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
                 const phase = progress <= 0 ? 0 : progress >= 1 ? 2 : 1;
                 if (phases[index] === phase) continue;
                 phases[index] = phase;
+                // 胶囊底色跟着副主题色走；换主题时 phases 会被清空，
+                // 于是会走到这里重新刷一次，不用额外监听。
+                span.style.background = pillBackground(theme.secondaryColor);
                 if (phase === 0) {
                     span.style.color = theme.secondaryColor;
                     span.style.opacity = '0.4';

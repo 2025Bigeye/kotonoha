@@ -8,7 +8,7 @@
 // 不用 lyrics.transform、不改宿主歌词，避免歌词重挂载。
 
 import { annotateSong, readCachedTable } from './annotate.mjs';
-import { rubyTokensOf, splitWords } from './align.mjs';
+import { rubyTokensOf } from './align.mjs';
 import { mountKotonoha } from './stage.mjs';
 
 /** 行数设置的键名。 */
@@ -200,10 +200,14 @@ export default function activate(folium) {
             credentials,
             song,
             lines: hostLines,
-            // 必须和渲染时切词走同一条路径（align.splitWords），否则注解的词数和
-            // 渲染的词数对不上，整行会掉进降级。第二参是**函数**，不是 folium.lyrics 对象。
-            splitter: (line) => splitWords(line, (target) => folium.lyrics.segmentWords(target)),
             rubyOf: (line) => rubyTokensOf(line).map((token) => token.ruby).join(''),
+            // 逐行到达就逐行生效：整首歌要几十次请求，等全部完成才上屏会让人
+            // 长时间盯着降级画面。
+            onLine: (lineKey, words) => {
+                if (songKey !== lastSongKey) return;
+                annotationTable = { ...annotationTable, [lineKey]: words };
+                notifyChange();
+            },
         });
         if (songKey !== lastSongKey) return;
             annotationTable = table;
@@ -251,6 +255,21 @@ export default function activate(folium) {
 
             // 这一首歌：有宿主歌词就补一次注解（mount 早于 lyrics.loaded 也没关系）。
             if (ctx.song && ctx.lines?.length) ensureAnnotations(ctx.song, ctx.lines).catch(() => {});
+
+            // 兜底轮询：播放页挂载时 ctx.lines 往往还是空的，之后本应靠
+            // `lyrics.loaded` 事件触发；但实测重启后恢复播放时该事件不一定再发，
+            // 结果整首歌一直停在降级画面。这里在拿到歌词前每 3 秒补抓一次，
+            // 最多 20 次（约 1 分钟）就停，不会长期占用。
+            let tries = 0;
+            const retry = setInterval(() => {
+                tries += 1;
+                if (tries > 20 || Object.keys(annotationTable).length > 0) {
+                    clearInterval(retry);
+                    return;
+                }
+                if (ctx.song && ctx.lines?.length) ensureAnnotations(ctx.song, ctx.lines).catch(() => {});
+            }, 3000);
+            ctx.onDispose(() => clearInterval(retry));
 
             // 注解异步到达时，让舞台重画当前行（否则要等下一次换行才看到）。
             let stage = null;

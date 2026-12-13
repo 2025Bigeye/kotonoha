@@ -23,11 +23,15 @@ export function splitWords(line, segmentWords) {
     const text = line.fullText ?? '';
     if (!text) return [];
 
-    // 显示粒度优先用宿主的文节分词（ICU），它给的是**词**；
+    // 显示粒度优先用宿主的文节分词（ICU），它通常给的是**词**；
     // 而 `line.words` 常常是逐字/逐音拍（实测「鯨が鳴くような耳鳴りが」被切成
     // 鯨/が/鳴/く/よ/う/な/耳/鳴/り/が 共 11 个单字，而 segmentWords 给的是
     // 鯨が / 鳴くような / 耳鳴りが 三个词）。以前优先取 words，等于主动丢掉
     // 了好句子，中文也只能跟着被拆碎。
+    //
+    // 但 segmentWords 也不保证是词：实测另一个音源对「飲み込んでいた」同样
+    // 返回 7 个单字。所以这里只把它当作**候选**，最终粒度由调用方
+    // （AI 注解里的 ja 词表）决定；本函数是拿不到注解时的兜底。
     /** @type {string[]} */
     let segments = [];
     try {
@@ -38,7 +42,6 @@ export function splitWords(line, segmentWords) {
         segments = [];
     }
 
-    // 分词不可用（宿主版本差异、纯标点行等）时退回宿主 words 的切分。
     if (segments.length === 0) {
         if (words.length > 1) {
             return words.map((word) => ({
@@ -55,9 +58,23 @@ export function splitWords(line, segmentWords) {
         );
     }
 
-    // 时间戳只能来自 `line.words`。分词片段与 words 的边界不重合，
-    // 所以按"字符偏移 → 时间"线性插值：把 words 拼成一条时间轴，
-    // 再对每个分词的起止字符偏移取样。
+    return timingForSegments(segments, line);
+}
+
+/**
+ * 给一组**自定义**分词结果配时间。
+ *
+ * 时间戳只能来自 `line.words`。分词边界与 words 边界一般不重合，
+ * 所以把 words 拼成一条"字符偏移 → 时间"的时间轴，再对每个片段的
+ * 起止字符偏移线性插值。
+ *
+ * 这样粒度就与宿主无关了：AI 可以按自己的词切，时间依然贴合。
+ * @param {string[]} segments
+ * @param {any} line
+ * @returns {{ text: string, start: number, end: number }[]}
+ */
+export function timingForSegments(segments, line) {
+    const words = Array.isArray(line?.words) ? line.words : [];
     const marks = [];
     let offset = 0;
     for (const word of words) {
@@ -73,8 +90,8 @@ export function splitWords(line, segmentWords) {
     }
     const firstMark = marks[0];
     const lastMark = marks[marks.length - 1];
-    const fallbackStart = firstMark ? firstMark.start : (Number(line.startTime) || 0);
-    const fallbackEnd = lastMark ? lastMark.end : (Number(line.endTime) || 0);
+    const fallbackStart = firstMark ? firstMark.start : (Number(line?.startTime) || 0);
+    const fallbackEnd = lastMark ? lastMark.end : (Number(line?.endTime) || 0);
 
     /** 某个字符偏移处的时间；落在哪个 word 里就在那个 word 内线性插值。 */
     const timeAt = (target) => {
@@ -90,13 +107,13 @@ export function splitWords(line, segmentWords) {
 
     let cursor = 0;
     return segments.map((segment) => {
+        const text = String(segment);
         const from = cursor;
-        cursor += String(segment).length;
-        const to = cursor;
+        cursor += text.length;
         const start = timeAt(from);
-        const end = timeAt(to);
+        const end = timeAt(cursor);
         return {
-            text: segment,
+            text,
             start: start ?? fallbackStart,
             end: end ?? fallbackEnd,
         };
@@ -170,16 +187,7 @@ export function rubyTokensOf(line) {
  *          units 按日文语序；cnGroups 已按中文语序排好。
  */
 export function buildUnits(line, helpers, annotation) {
-    const tokens = splitWords(line, helpers.segmentWords);
-    if (tokens.length === 0) return { units: [], cnGroups: [] };
-
-    const rubies = rubyTokensOf(line);
-    // 宿主 ruby 是按 host word 索引的。只有 token 与 host word 一一对应时
-    // （即 splitWords 走了 line.words 分支）才能按下标取，否则会把整行读音贴到第一个词上。
-    const wordCount = Array.isArray(line.words) ? line.words.length : 0;
-    const rubyAligned = wordCount > 1 && wordCount === tokens.length;
-
-    /** 新格式的日文词表：{ ja: [{kana, romaji}], zh: [{text, ja: [索引]}] }。 */
+    /** 新格式的日文词表：{ ja: [{text, kana, romaji}], zh: [{text, ja: [索引]}] }。 */
     const jaWords = Array.isArray(annotation?.ja) ? annotation.ja : null;
     /** 旧格式（逐词数组，可能包在 { words } 里）：每项带 cn 与 order。 */
     const legacy = Array.isArray(annotation)
@@ -187,6 +195,27 @@ export function buildUnits(line, helpers, annotation) {
         : Array.isArray(annotation?.words)
             ? annotation.words
             : null;
+
+    // 模型给了日文词表（每项带 text）就用**它**决定粒度，时间由字符偏移插值。
+    // 这一点很关键：宿主的切分粒度不稳定——同一份代码，有的音源给文节，
+    // 有的（实测「飲み込んでいた」）给 7 个单字。交给模型后与宿主无关。
+    const modelTexts =
+        jaWords && jaWords.length > 0 && jaWords.every((word) => typeof word?.text === 'string' && word.text)
+            ? jaWords.map((word) => word.text)
+            : null;
+
+    const tokens = modelTexts ? timingForSegments(modelTexts, line) : splitWords(line, helpers.segmentWords);
+    if (tokens.length === 0) return { units: [], cnGroups: [] };
+
+    const rubies = rubyTokensOf(line);
+    // 宿主 ruby 是按 host word 索引的。只有 token 与 host word 一一对应时
+    // （即走的是 line.words 分支）才能按下标取，否则会把整行读音贴到第一个词上。
+    const wordCount = Array.isArray(line.words) ? line.words.length : 0;
+    const rubyAligned = wordCount > 1 && wordCount === tokens.length;
+
+    // 注意：用于"定粒度"的 modelTexts 只是字符串数组，不能拿来当注解对象读
+    // `.kana/.romaji`（之前就错在这里，结果全场罗马音为空、整行掉进降级）。
+    // 这里始终指向真正的注解对象数组。
     const annotated = jaWords ?? legacy;
     const annotationFits = Boolean(annotated) && annotated.length === tokens.length;
 
