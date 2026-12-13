@@ -327,15 +327,29 @@ function parseOrder(value, index) {
  * @param {Unit[]} units
  * @param {string} [translation] 该行原译文，用来判断中文覆盖率
  */
+/**
+ * 本行是否需要注音（决定 hasAnnotations 的判定分支）。
+ * 韩文/拉丁语种（两行显示，romaji 全空）只看中文覆盖；日文语种沿用
+ * 「80% 词有 romaji」的旧判据——它防的是注解表错行/错词。
+ * @param {Unit[]} units
+ */
+function wantsPhonetics(units) {
+    // 混排也可能有假名；用第一个可读词判断：含假名或汉字 → 日文路线。
+    const readable = units.find((unit) => READABLE.test(unit.jp ?? ''));
+    return readable ? !/^[A-Za-z\p{Script=Hangul}\s]+$/u.test(readable.jp ?? '') : true;
+}
+
 export function hasAnnotations(units, translation) {
     if (units.length === 0) return false;
-    const needRomaji = units.filter(
-        (unit) => READABLE.test(unit.jp ?? '') && !ROMAJI_LESS.test((unit.jp ?? '').trim()),
-    );
-    if (needRomaji.length === 0) return false;
-    const withRomaji = needRomaji.filter((unit) => unit.romaji).length;
-    // 允许个别遗漏，但不接受大面积缺失——那说明注解根本不是这行词的。
-    if (withRomaji < Math.ceil(needRomaji.length * 0.8)) return false;
+    if (wantsPhonetics(units)) {
+        const needRomaji = units.filter(
+            (unit) => READABLE.test(unit.jp ?? '') && !ROMAJI_LESS.test((unit.jp ?? '').trim()),
+        );
+        if (needRomaji.length === 0) return false;
+        const withRomaji = needRomaji.filter((unit) => unit.romaji).length;
+        // 允许个别遗漏，但不接受大面积缺失——那说明注解根本不是这行词的。
+        if (withRomaji < Math.ceil(needRomaji.length * 0.8)) return false;
+    }
 
     const cnText = units.map((unit) => unit.cn || '').join('');
     if (!cnText) return false;
