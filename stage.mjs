@@ -30,11 +30,66 @@ const ALPHA_PAST = 0.26;
 const READABLE_JP = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}A-Za-z]/u;
 
 /**
- * 词背后那层胶囊的底色：副主题色 + 很低的不透明度。
- * 要求"尽量透明"，所以只给 14%，换主题时跟着变。
- * @param {string} color 宿主副主题色
+ * 默认外观/动画参数。
+ *
+ * 每一项都能在「设置 → 模组 → 言叶」里改；这里只是缺省值与范围的兜底，
+ * 与 client.mjs 的 visualizerSettings 一一对应（改那边记得同步这边）。
  */
-const pillBackground = (color) => `color-mix(in srgb, ${color} 14%, transparent)`;
+const DEFAULT_TUNING = {
+    bottomSafe: 12,      // 底部留白，容器高度百分比
+    maxWidth: 88,        // 内容最大宽度，容器宽度百分比
+    fontScale: 1,        // 叠加在宿主字号上的倍率
+    rowGap: 0.34,        // 行间距（em，按假名行字号）
+    wordGap: 0.42,       // 词间距（em）
+    romajiRatio: 0.72,   // 罗马音行字号比例
+    cnRatio: 0.86,       // 中文行字号比例
+    capsuleEnabled: true,
+    capsuleAlpha: 14,    // 词背景不透明度，百分比
+    capsuleRadius: 999,  // 词背景圆角，px
+    glow: 16,            // 正在唱的发光半径，px
+    linkAlphaFuture: 18, // 未唱连线不透明度，百分比
+    linkAlphaPast: 26,   // 已唱连线不透明度，百分比
+    linkWidth: 1.2,      // 连线粗细，px
+    linkFlow: true,      // 正在唱的连线是否画流动渐变
+    pelletEnabled: true, // 间奏纯标点行是否画胶囊
+};
+
+/** 取一个数字设置值；非数字时回退默认值（范围已由宿主按 schema 夹紧）。 */
+const numberSetting = (values, key, fallback) => {
+    const raw = Number(values?.[key]);
+    return Number.isFinite(raw) ? raw : fallback;
+};
+
+/** 取一个布尔设置值；非布尔时回退默认值。 */
+const booleanSetting = (values, key, fallback) =>
+    typeof values?.[key] === 'boolean' ? values[key] : fallback;
+
+/** 从宿主设置里读出整套外观/动画参数。 */
+const readTuning = (values) => ({
+    bottomSafe: numberSetting(values, 'bottomSafe', DEFAULT_TUNING.bottomSafe),
+    maxWidth: numberSetting(values, 'maxWidth', DEFAULT_TUNING.maxWidth),
+    fontScale: numberSetting(values, 'fontScale', DEFAULT_TUNING.fontScale),
+    rowGap: numberSetting(values, 'rowGap', DEFAULT_TUNING.rowGap),
+    wordGap: numberSetting(values, 'wordGap', DEFAULT_TUNING.wordGap),
+    romajiRatio: numberSetting(values, 'romajiRatio', DEFAULT_TUNING.romajiRatio),
+    cnRatio: numberSetting(values, 'cnRatio', DEFAULT_TUNING.cnRatio),
+    capsuleEnabled: booleanSetting(values, 'capsuleEnabled', DEFAULT_TUNING.capsuleEnabled),
+    capsuleAlpha: numberSetting(values, 'capsuleAlpha', DEFAULT_TUNING.capsuleAlpha),
+    capsuleRadius: numberSetting(values, 'capsuleRadius', DEFAULT_TUNING.capsuleRadius),
+    glow: numberSetting(values, 'glow', DEFAULT_TUNING.glow),
+    linkAlphaFuture: numberSetting(values, 'linkAlphaFuture', DEFAULT_TUNING.linkAlphaFuture),
+    linkAlphaPast: numberSetting(values, 'linkAlphaPast', DEFAULT_TUNING.linkAlphaPast),
+    linkWidth: numberSetting(values, 'linkWidth', DEFAULT_TUNING.linkWidth),
+    linkFlow: booleanSetting(values, 'linkFlow', DEFAULT_TUNING.linkFlow),
+    pelletEnabled: booleanSetting(values, 'pelletEnabled', DEFAULT_TUNING.pelletEnabled),
+});
+
+/**
+ * 词背后那层胶囊的底色：副主题色 + 设置里的不透明度。
+ * @param {string} color 宿主副主题色
+ * @param {number} alpha 百分比（0 表示不画）
+ */
+const pillBackground = (color, alpha) => `color-mix(in srgb, ${color} ${alpha}%, transparent)`;
 
 /**
  * 挂载一次。
@@ -53,11 +108,37 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
     root.style.cssText = [
         'position:absolute', 'inset:0',
         'display:flex', 'align-items:center', 'justify-content:center',
-        // 左右留白；底部多留一截，避开宿主的进度条与播放控件，
-        // 顶部也留一点，避免压住封面上方的元素。
-        'padding:6% 6% 12%', 'box-sizing:border-box', 'overflow:hidden', 'pointer-events:none',
+        // padding 由 applyLayoutTuning 按设置写入（底部留白 + 最大宽度）。
+        'box-sizing:border-box', 'overflow:hidden', 'pointer-events:none',
     ].join(';');
     container.appendChild(root);
+
+    /** 当前生效的外观/动画参数；由 refreshTuning() 从宿主设置里读。 */
+    let tuning = { ...DEFAULT_TUNING };
+
+    /**
+     * 按当前设置布置容器留白。
+     *
+     * 「最大宽度」不做在 stack 上：stack 的列轨道是 max-content，给它限宽会让
+     * 盒子与内容宽度不一致、fitToWidth 量不准（踩过）。改成用左右 padding 收窄
+     * 可用区域，语义一样、测量干净。
+     */
+    function applyLayoutTuning() {
+        const side = Math.max(0, Math.min(30, (100 - tuning.maxWidth) / 2));
+        const top = Math.min(6, side);
+        root.style.padding = `${top}% ${side}% ${Math.max(0, tuning.bottomSafe)}%`;
+    }
+
+    /** 从宿主设置里重新读一遍外观/动画参数。 */
+    function refreshTuning() {
+        try {
+            tuning = readTuning(ctx.getSettings());
+        } catch {
+            tuning = { ...DEFAULT_TUNING };
+        }
+        applyLayoutTuning();
+    }
+    refreshTuning();
 
     // 光束画在文字下面，不挡字。
     const canvas = document.createElement('canvas');
@@ -81,7 +162,7 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         // 不要给 stack 限宽：限宽会把 stack 盒子卡在容器宽度上，
         // 而 max-content 列轨道照样按内容撑出去，于是「盒子 666px、内容 696px」，
         // 量溢出时读数自相矛盾、缩放迭代算不准。宽度交给 fitToWidth() 控制。
-        'row-gap:0.34em', 'text-align:center',
+        'text-align:center',
     ].join(';');
     root.appendChild(stack);
 
@@ -245,18 +326,18 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
             span.style.cssText = [
                 'display:flex', 'align-items:center', 'justify-content:center',
                 'padding:0.06em 0.26em',
-                'border-radius:999px',
-                `background:${pillBackground(theme.secondaryColor)}`,
+                `border-radius:${tuning.capsuleRadius}px`,
+                // 关掉词背景时留一条透明底，避免其他样式随开关抖动。
+                `background:${tuning.capsuleEnabled ? pillBackground(theme.secondaryColor, tuning.capsuleAlpha) : 'transparent'}`,
                 'transition:none', 'min-width:0', 'white-space:pre',
             ].join(';');
             span.style.fontFamily = kind === 'cn' ? translationFamily : fontFamily;
-            // 三行字号差距收窄：罗马音 0.72、中文 0.86、假名/原文 1。
-            // 之前 0.6/0.78 差得太开，看着散；过小也让罗马音难读。
-            const ratio = kind === 'romaji' ? 0.72 : kind === 'cn' ? 0.86 : 1;
-            span.style.fontSize = `${BASE_FONT * scale * ratio}px`;
+            // 行字号比例可在设置里调：罗马音 / 中文 / 假名与原文（固定 1）。
+            const ratio = kind === 'romaji' ? tuning.romajiRatio : kind === 'cn' ? tuning.cnRatio : 1;
+            span.style.fontSize = `${BASE_FONT * scale * tuning.fontScale * ratio}px`;
             // 记下未缩放前的字号：fitToWidth() 超标时只改字号，不动别的。
             // 用 setAttribute 而不是 dataset —— 冒烟测试的 DOM 桩没有 dataset。
-            span.setAttribute('data-base-font', String(BASE_FONT * scale * ratio));
+            span.setAttribute('data-base-font', String(BASE_FONT * scale * tuning.fontScale * ratio));
             span.style.fontWeight = String(kind === 'kana' || kind === 'jp' ? weight : Math.max(300, weight - 100));
             return span;
         };
@@ -280,7 +361,8 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         // 词与词之间的缝：subgrid 会继承父网格的列间距，所以只在这里设一次，
         // 三/四行的缝就完全一致。用 px 而不是 em —— stack 上的 em 取的是
         // 继承来的根字号，不是歌词字号。
-        stack.style.columnGap = `${Math.round(BASE_FONT * scale * 0.42)}px`;
+        stack.style.columnGap = `${Math.round(BASE_FONT * scale * tuning.fontScale * tuning.wordGap)}px`;
+        stack.style.rowGap = `${Math.round(BASE_FONT * scale * tuning.fontScale * tuning.rowGap)}px`;
 
         // 假名行按日文语序排（降级时 kana 就是原文或宿主 ruby）。
         put('kana', units.map((unit) => makeSpan(unit.kana, 'kana')));
@@ -314,7 +396,7 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
             cnBox.style.alignItems = 'center';
             // 不参与父网格的列轨道，用自身间距。
             cnBox.style.gridTemplateColumns = 'none';
-            cnBox.style.gap = `${Math.round(BASE_FONT * scale * 0.42)}px`;
+            cnBox.style.gap = `${Math.round(BASE_FONT * scale * tuning.fontScale * tuning.wordGap)}px`;
             for (const span of state.spans.cn) cnBox.appendChild(span);
         } else {
             // 降级：整行文案只建一个节点，居中显示；每个词的连线都扇向这一个终点。
@@ -386,7 +468,10 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         state.unitCount = count;
         links = [];
 
-        const font = BASE_FONT * scale;
+        // 设置里关掉间奏胶囊时，这一行就什么都不画（只清空上一条）。
+        if (!tuning.pelletEnabled) return;
+
+        const font = BASE_FONT * scale * tuning.fontScale;
         const pillWidth = Math.round(font * 0.42);
         const pillHeight = Math.round(font * 0.16);
         const gap = Math.round(font * 0.3);
@@ -407,9 +492,10 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
                 'display:block',
                 `width:${pillWidth}px`,
                 `height:${pillHeight}px`,
-                'border-radius:999px',
+                `border-radius:${tuning.capsuleRadius}px`,
                 `background:${theme.secondaryColor}`,
-                'opacity:0.55',
+                // 跟词背景同一个不透明度旋钮，但胶囊行是唯一内容，给足可见度。
+                `opacity:${Math.max(0.15, Math.min(1, tuning.capsuleAlpha / 40))}`,
                 'transition:none',
             ].join(';');
             row.appendChild(pill);
@@ -442,7 +528,7 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
      */
     function fitToWidth(scale) {
         if (state.unitCount === 0) return;
-        const gapBase = Math.round(BASE_FONT * scale * 0.42);
+        const gapBase = Math.round(BASE_FONT * scale * tuning.fontScale * tuning.wordGap);
         // 冒烟测试的 DOM 桩没有 getComputedStyle / 布局引擎，跳过缩放。
         // 真渲染里这两个都存在，不影响功能。
         if (typeof getComputedStyle !== 'function') {
@@ -628,24 +714,30 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
             const progress = unitProgress(unit, time);
             painter.save();
             if (progress <= 0) {
-                painter.globalAlpha = ALPHA_FUTURE;
+                painter.globalAlpha = Math.max(0, Math.min(1, tuning.linkAlphaFuture / 100));
                 painter.strokeStyle = theme.secondaryColor;
-                painter.lineWidth = 1.2;
+                painter.lineWidth = tuning.linkWidth;
             } else if (progress >= 1) {
-                painter.globalAlpha = ALPHA_PAST;
+                painter.globalAlpha = Math.max(0, Math.min(1, tuning.linkAlphaPast / 100));
                 painter.strokeStyle = theme.secondaryColor;
-                painter.lineWidth = 1.4;
+                painter.lineWidth = tuning.linkWidth * 1.15;
             } else {
-                // 正在唱：流动的渐变光带。
+                // 正在唱：默认画流动的渐变光带，关掉就用纯色（省一点重绘）。
                 painter.globalAlpha = 0.55 + 0.45 * Math.sin(Math.PI * progress);
-                const gradient = painter.createLinearGradient(link.x1, link.y1, link.x2, link.y2);
-                gradient.addColorStop(0, theme.accentColor);
-                gradient.addColorStop(0.5, theme.primaryColor);
-                gradient.addColorStop(1, theme.accentColor);
-                painter.strokeStyle = gradient;
-                painter.lineWidth = 2.4;
-                painter.shadowColor = theme.accentColor;
-                painter.shadowBlur = 12;
+                if (tuning.linkFlow) {
+                    const gradient = painter.createLinearGradient(link.x1, link.y1, link.x2, link.y2);
+                    gradient.addColorStop(0, theme.accentColor);
+                    gradient.addColorStop(0.5, theme.primaryColor);
+                    gradient.addColorStop(1, theme.accentColor);
+                    painter.strokeStyle = gradient;
+                } else {
+                    painter.strokeStyle = theme.accentColor;
+                }
+                painter.lineWidth = tuning.linkWidth * 2;
+                if (tuning.glow > 0) {
+                    painter.shadowColor = theme.accentColor;
+                    painter.shadowBlur = tuning.glow * 0.75;
+                }
             }
             painter.beginPath();
             painter.moveTo(link.x1, link.y1);
@@ -673,7 +765,9 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
                 phases[index] = phase;
                 // 胶囊底色跟着副主题色走；换主题时 phases 会被清空，
                 // 于是会走到这里重新刷一次，不用额外监听。
-                span.style.background = pillBackground(theme.secondaryColor);
+                span.style.background = tuning.capsuleEnabled
+                    ? pillBackground(theme.secondaryColor, tuning.capsuleAlpha)
+                    : 'transparent';
                 if (phase === 0) {
                     span.style.color = theme.secondaryColor;
                     span.style.opacity = '0.4';
@@ -686,7 +780,7 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
                     span.style.color = theme.accentColor;
                     span.style.opacity = '1';
                     // 发光强度只在进入"正在唱"时定一次，避免每帧改 textShadow。
-                    span.style.textShadow = `0 0 16px ${theme.accentColor}`;
+                    span.style.textShadow = tuning.glow > 0 ? `0 0 ${tuning.glow}px ${theme.accentColor}` : 'none';
                 }
             }
         }
@@ -768,8 +862,13 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         const index = activeIndex();
         const signature = themeSignature();
         const rowCount = clampRows(readRows());
-        // 需要重建的条件：换行、换行数、字体/字号变了。
-        if (`line:${index}` !== renderedKey || rowCount !== rows || signature !== renderedTheme) {
+        // 外观/动画设置变了也要整行重建：字号、间距、胶囊、连线都写在 DOM/画布里，
+        // 只重画的话改动不会生效。
+        const previousTuning = JSON.stringify(tuning);
+        refreshTuning();
+        const tuningChanged = JSON.stringify(tuning) !== previousTuning;
+        // 需要重建的条件：换行、换行数、字体/字号变了、外观设置变了。
+        if (`line:${index}` !== renderedKey || rowCount !== rows || signature !== renderedTheme || tuningChanged) {
             rows = rowCount;
             activeRows = rows === 4 ? ROWS_4 : ROWS_3;
             renderLine(index);
