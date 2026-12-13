@@ -13,12 +13,11 @@ const ROWS_4 = ['romaji', 'kana', 'jp', 'cn'];
 const ALL_ROWS = ROWS_4;
 
 /** 每行相对高度。 */
-const ROW_WEIGHT = { romaji: 0.62, kana: 1, jp: 1, cn: 0.78 };
 
 /** 字号基准（CSS px），再乘宿主全局歌词字号。 */
 // 基准字号（CSS px），再乘宿主全局歌词字号。v0.1.1 起从 34 提到 52：
 // 用户在真实播放页反馈「显示效果要大一点」。
-const BASE_FONT = 52;
+const BASE_FONT = 64;
 
 /** 光束透明度：未唱 / 唱过 / 正在唱。 */
 const ALPHA_FUTURE = 0.18;
@@ -35,22 +34,55 @@ const ALPHA_PAST = 0.26;
  *        取注解表：键是行 id 或整行文本，值是逐词 {kana,romaji,cn}
  */
 export function mountKotonoha(folium, container, ctx, initialRows, readRows, annotationsOf) {
+    // 跟宿主内置模式一致的做法：铺满容器、flex 居中、让内容自己决定高度。
+    // 不自己算纵向 band / top / height —— 那会跟宿主的容器约束和底部控件打架。
     const root = document.createElement('div');
-    root.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;';
+    root.style.cssText = [
+        'position:absolute', 'inset:0',
+        'display:flex', 'align-items:center', 'justify-content:center',
+        // 左右留白；底部多留一截，避开宿主的进度条与播放控件，
+        // 顶部也留一点，避免压住封面上方的元素。
+        'padding:6% 6% 12%', 'box-sizing:border-box', 'overflow:hidden', 'pointer-events:none',
+    ].join(';');
     container.appendChild(root);
 
+    // 光束画在文字下面，不挡字。
     const canvas = document.createElement('canvas');
-    canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;';
+    canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;';
     root.appendChild(canvas);
     const painter = canvas.getContext('2d');
+
+    // 所有行共用一套列轨道：三/四行必须是同一个 grid 的子网格（subgrid），
+    // 列宽取各行里最宽的那个词，词中心才会真正竖直对齐。
+    // 之前每行各自是一个独立 grid，各按自己的内容算列宽——实测三行列宽
+    // 561/666/609px，只有中间那个词对得上，两侧全错开，连线自然是斜的。
+    const stack = document.createElement('div');
+    stack.style.cssText = [
+        'position:relative', 'display:grid',
+        // 轨道必须是 max-content（不能用 minmax(0, max-content)）：
+        // 后者在空间不够时会把列压窄、把文字裁掉，而且量不出来——
+        // 实测 scrollWidth 733px 被压进 666px 的容器里，字就叠在一起了。
+        // 放不下的问题交给 fitToWidth() 按字号缩放解决。
+        'grid-template-columns:repeat(1, max-content)',
+        'justify-content:center', 'align-content:center',
+        // 不要给 stack 限宽：限宽会把 stack 盒子卡在容器宽度上，
+        // 而 max-content 列轨道照样按内容撑出去，于是「盒子 666px、内容 696px」，
+        // 量溢出时读数自相矛盾、缩放迭代算不准。宽度交给 fitToWidth() 控制。
+        'row-gap:0.34em', 'text-align:center',
+    ].join(';');
+    root.appendChild(stack);
 
     /** @type {Record<string, HTMLElement>} */
     const boxes = {};
     for (const key of ALL_ROWS) {
         const box = document.createElement('div');
-        box.style.cssText =
-            'position:absolute;left:0;right:0;display:flex;justify-content:center;align-items:center;white-space:pre;opacity:0;';
-        root.appendChild(box);
+        // 横跨全部列；display / 子网格模板由 put() 按这一行是「逐词」还是
+        // 「整行」决定。先占位并隐藏。
+        box.style.cssText = [
+            'display:none', 'grid-column:1 / -1', 'justify-content:center',
+            'align-items:center', 'white-space:pre', 'min-width:0', 'max-width:100%',
+        ].join(';');
+        stack.appendChild(box);
         boxes[key] = box;
     }
 
@@ -130,7 +162,9 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
     function clearRows() {
         for (const key of ALL_ROWS) {
             boxes[key].replaceChildren();
-            boxes[key].style.opacity = '0';
+            // 显隐由 display 控制（见 layoutRows / put），不再用 opacity：
+            // 之前这里把 opacity 置 0 而 put() 不再恢复，导致文字建好却全透明。
+            boxes[key].style.opacity = '';
         }
         state = {
             unitCount: 0, units: [],
@@ -174,28 +208,43 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         const makeSpan = (text, kind) => {
             const span = document.createElement('span');
             span.textContent = text;
-            // 用 flex 项而不是 inline-block：三行用同一套「每词等分」的列宽，
-            // 词中心才会竖直对齐。否则各行字号不同（罗马音 0.6×、中文 0.78×），
-            // 浏览器各自居中会让词中心错开，连线变成斜的。
-            span.style.cssText = 'display:flex;align-items:center;justify-content:center;padding:0 0.1em;transition:none;min-width:0;';
-            span.style.flex = '1 1 0';
+            // 三行共用 stack 的同一套列轨道（subgrid），词中心本来就在一条竖线上；
+            // 这里只负责把文字放进自己的格子里居中。
+            // 词与词之间的缝由 stack 的 column-gap 统一给，不在这里加 padding，
+            // 否则缝宽会随字号各行不同。
+            span.style.cssText = 'display:flex;align-items:center;justify-content:center;padding:0;transition:none;min-width:0;white-space:pre;';
             span.style.fontFamily = kind === 'cn' ? translationFamily : fontFamily;
-            span.style.fontSize = `${BASE_FONT * scale * (kind === 'romaji' ? 0.6 : kind === 'cn' ? 0.78 : 1)}px`;
+            // 三行字号差距收窄：罗马音 0.72、中文 0.86、假名/原文 1。
+            // 之前 0.6/0.78 差得太开，看着散；过小也让罗马音难读。
+            const ratio = kind === 'romaji' ? 0.72 : kind === 'cn' ? 0.86 : 1;
+            span.style.fontSize = `${BASE_FONT * scale * ratio}px`;
+            // 记下未缩放前的字号：fitToWidth() 超标时只改字号，不动别的。
+            // 用 setAttribute 而不是 dataset —— 冒烟测试的 DOM 桩没有 dataset。
+            span.setAttribute('data-base-font', String(BASE_FONT * scale * ratio));
             span.style.fontWeight = String(kind === 'kana' || kind === 'jp' ? weight : Math.max(300, weight - 100));
             return span;
         };
 
         const put = (key, spans) => {
             state.spans[key] = spans;
-            // 三行用同一套列模板（每词等宽一列），词中心才会竖直对齐：
-            // 各行字号不同（罗马音 0.6×、中文 0.78×、假名 1×），若各自按内容居中，
-            // 词中心会错开，连线就变成斜的。
-            boxes[key].style.display = 'grid';
-            boxes[key].style.gridTemplateColumns = `repeat(${spans.length}, 1fr)`;
-            boxes[key].style.justifyContent = 'center';
-            for (const span of spans) boxes[key].appendChild(span);
-            boxes[key].style.opacity = '1';
+            // 行与行之间的纵向间距交给 stack 的 gap，不在这里算高度。
+            const box = boxes[key];
+            box.style.display = 'grid';
+            // subgrid：不自算列宽，直接沿用 stack 的列轨道。三/四行里同一个词
+            // 因此共用一条竖线（连线是垂直的）；中文行按 order 重排后，
+            // 连线才按语序交叉。
+            box.style.gridTemplateColumns = 'subgrid';
+            box.style.justifyContent = 'center';
+            for (const span of spans) box.appendChild(span);
         };
+
+        // 先定列数：所有行共用这一套轨道（subgrid 只能沿用父网格的轨道）。
+        // 用 max-content 让每列刚好容下三/四行里最宽的那个词。
+        stack.style.gridTemplateColumns = `repeat(${units.length}, max-content)`;
+        // 词与词之间的缝：subgrid 会继承父网格的列间距，所以只在这里设一次，
+        // 三/四行的缝就完全一致。用 px 而不是 em —— stack 上的 em 取的是
+        // 继承来的根字号，不是歌词字号。
+        stack.style.columnGap = `${Math.round(BASE_FONT * scale * 0.42)}px`;
 
         // 假名行按日文语序排（降级时 kana 就是原文或宿主 ruby）。
         put('kana', units.map((unit) => makeSpan(unit.kana, 'kana')));
@@ -224,14 +273,19 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
             // 不能把同一个节点 append 多次——appendChild 对已挂载节点是"移动"，
             // 盒子里只会剩一个，连线长度会变成 0。
             const romajiSpan = makeSpan(line.romanization || '', 'romaji');
+            boxes.romaji.style.display = 'flex';
+            boxes.romaji.style.justifyContent = 'center';
+            // 整行节点不参与列轨道，清掉 subgrid 模板。
+            boxes.romaji.style.gridTemplateColumns = 'none';
             boxes.romaji.appendChild(romajiSpan);
-            boxes.romaji.style.opacity = '1';
             state.spans.romaji = units.map(() => romajiSpan);
             state.spanUnit.romaji = units.map(() => 0);
 
             const cnSpan = makeSpan(line.translation || '', 'cn');
+            boxes.cn.style.display = 'flex';
+            boxes.cn.style.justifyContent = 'center';
+            boxes.cn.style.gridTemplateColumns = 'none';
             boxes.cn.appendChild(cnSpan);
-            boxes.cn.style.opacity = '1';
             state.spans.cn = units.map(() => cnSpan);
             state.spanUnit.cn = units.map(() => 0);
         }
@@ -242,6 +296,7 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         state.phases = { romaji: [], kana: [], jp: [], cn: [] };
 
         layoutRows();
+        fitToWidth(scale);
         rebuildLinks();
         // grid 列模板刚设上，浏览器这一帧还没排版完，量到的可能是旧尺寸。
         // 排到下一帧再量一次，确保连线端点是真实布局位置。
@@ -256,22 +311,81 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         renderedShowText = ctx.getDisplay().showText !== false;
     }
 
-    /** 按行数设置纵向分配条带。 */
+    /**
+     * 只负责哪几行可见。
+     *
+     * 纵向位置交给 stack 的 flex 居中 + gap，不再按容器高度算 band/top/height——
+     * 那样会跟宿主的容器约束、底部进度条和控件打架（0.1.1 之前的实现就是这样）。
+     */
     function layoutRows() {
-        const height = size.height || root.clientHeight || 1;
-        const weights = activeRows.map((key) => ROW_WEIGHT[key] ?? 1);
-        const sum = weights.reduce((a, b) => a + b, 0) || 1;
-        // 字号放大到 52 之后，三/四行分到的留白也放宽一点，免得挤在一起。
-        const band = height * 0.82;
-        let top = (height - band) / 2;
-        activeRows.forEach((key, index) => {
-            const h = (band * weights[index]) / sum;
-            boxes[key].style.top = `${top}px`;
-            boxes[key].style.height = `${h}px`;
-            top += h;
-        });
         for (const key of ALL_ROWS) {
-            if (!activeRows.includes(key)) boxes[key].style.opacity = '0';
+            if (!activeRows.includes(key)) {
+                boxes[key].style.display = 'none';
+                boxes[key].replaceChildren();
+                state.spans[key] = [];
+                state.phases[key] = [];
+            }
+        }
+    }
+
+    /**
+     * 整行放不下时按比例缩小字号。
+     *
+     * 表格列是 max-content，长句会直接把 stack 撑得比容器宽（overflow:hidden 一裁，
+     * 两头就没了）。这里用实测 DOM 宽度算一次缩放比，只在换行/改字号时跑，
+     * 不进逐帧路径。
+     */
+    function fitToWidth(scale) {
+        if (state.unitCount === 0) return;
+        const gapBase = Math.round(BASE_FONT * scale * 0.42);
+        // 冒烟测试的 DOM 桩没有 getComputedStyle / 布局引擎，跳过缩放。
+        // 真渲染里这两个都存在，不影响功能。
+        if (typeof getComputedStyle !== 'function') {
+            stack.style.columnGap = `${gapBase}px`;
+            return;
+        }
+        // clientWidth 含 padding（root 带 6%/12% 留白），要扣掉才是真正可用的地方。
+        const rootStyle = getComputedStyle(root);
+        const avail = root.clientWidth
+            - (parseFloat(rootStyle.paddingLeft) || 0)
+            - (parseFloat(rootStyle.paddingRight) || 0);
+        if (!avail) return;
+
+        // 竖直方向也不该顶出去；超过容器高度时同样缩小。
+        const availH = root.clientHeight
+            - (parseFloat(rootStyle.paddingTop) || 0)
+            - (parseFloat(rootStyle.paddingBottom) || 0);
+
+        const apply = (factor) => {
+            for (const key of ALL_ROWS) {
+                for (const span of state.spans[key] || []) {
+                    const base = Number(span.getAttribute('data-base-font') || 0);
+                    if (base) span.style.fontSize = `${(base * factor).toFixed(2)}px`;
+                }
+            }
+            // 字号变了，词间缝按同一比例收，否则小字配大缝更散。
+            stack.style.columnGap = `${Math.round(gapBase * factor)}px`;
+        };
+
+        // 下限 0.5：再小就不是能读的歌词了。放不下宁可稍微出框，
+        // 也不要缩成看不清的小字。
+        const MIN = 0.5;
+        let factor = 1;
+        apply(factor);
+
+        // 迭代收敛：列轨道是 max-content，改字号会让「天然宽度」跟着变，
+        // 一次算不准。最多三轮，每轮重量一次；装得下就停。
+        for (let pass = 0; pass < 3; pass += 1) {
+            const natural = stack.scrollWidth;
+            const naturalH = stack.scrollHeight || 1;
+            if (!natural) return;
+            const ratio = Math.min(avail / natural, availH / naturalH);
+            if (!Number.isFinite(ratio)) return;
+            if (ratio >= 0.999) break;
+            const next = Math.max(MIN, factor * ratio);
+            if (next >= factor - 0.001) break;
+            factor = next;
+            apply(factor);
         }
     }
 
@@ -502,8 +616,9 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
 
     const onResize = (next) => {
         size = { width: next.width, height: next.height };
-        layoutRows();
-        rebuildLinks();
+        // 尺寸变了，自适应缩放的可用宽度也变了，必须整行重建一次，
+        // 否则窗口变窄后文字仍然按旧宽度算的字号铺出去。
+        renderLine(activeIndex());
         needsPaint = true;
         if (ctx.isPaused()) paint();
     };
