@@ -131,19 +131,42 @@ export const SYSTEM_PROMPT = [
 ].join('\n');
 
 /**
- * 请求一行歌词的注解。
+ * 请求一行歌词的注解；「拼回原句不一致」时自动重试一次。
+ *
+ * 长句最容易整行报废：模型切长句时偶尔漏一个助词或多一个假名，
+ * 校验（ja-mismatch）把整行丢掉，用户看到的就是那行没注解。重试时在
+ * 用户消息里明确告诉它上次拼错了什么，多数一次就能过。
  * @param {{ apiKey: string, model: string }} credentials
  * @param {{ text: string, translation: string, kanaHint: string }} payload
  * @returns {Promise<{ ja: { text: string, kana: string, romaji: string }[],
  *                     zh: { text: string, ja: number[] }[] }>}
  */
 async function requestLine(fetchImpl, credentials, payload) {
+    try {
+        return await requestLineOnce(fetchImpl, credentials, payload, '');
+    } catch (error) {
+        // 只有「拼回原句不一致」值得重试：其余（网络、解析）重试大概率同样失败。
+        if (!error || error.message !== 'deepseek-ja-mismatch') throw error;
+        return requestLineOnce(fetchImpl, credentials, payload,
+            '注意：上一次输出的 ja[].text 拼接后与原句不一致，被拒绝。请逐字核对：把所有 ja[].text 按顺序拼接，必须与原句完全一致（含标点与空格）。',
+        );
+    }
+}
+
+/**
+ * 请求一行歌词的注解（单次）。
+ * @param {{ apiKey: string, model: string }} credentials
+ * @param {{ text: string, translation: string, kanaHint: string }} payload
+ * @param {string} retryHint 重试时的额外提示；首次为空串
+ */
+async function requestLineOnce(fetchImpl, credentials, payload, retryHint) {
     // 不把宿主的切分结果塞给模型：它的粒度不可靠（实测同一份代码有的音源给
     // 文节、有的给单字），给了反而会把模型带偏。只给原句与译文。
     const user = [
         `原句：${payload.text}`,
         `译文：${payload.translation}`,
         payload.kanaHint ? `宿主注音：${payload.kanaHint}` : '',
+        retryHint,
     ]
         .filter(Boolean)
         .join('\n');
@@ -163,6 +186,13 @@ async function requestLine(fetchImpl, credentials, payload) {
             temperature: 0.1,
             // 只要 JSON；宿主响应体上限 5 MB，正常用不到。
             response_format: { type: 'json_object' },
+            // 关掉"思考"（推理）。逐词注音是确定性的活儿，思考只会拖慢并多花
+            // 推理 token。实测（2026-12）：`thinking:{type:'disabled'}` 与
+            // `enable_thinking:false` 都被接受且不产生 reasoning；
+            // **不要**用 `reasoning_effort:'minimal'`——实测那个反而打开思考，
+            // 一次多花约 260 个推理 token。
+            thinking: { type: 'disabled' },
+            enable_thinking: false,
         }),
         timeoutMs: 30000,
     });

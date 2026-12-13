@@ -38,6 +38,7 @@ const READABLE_JP = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}A-Za-z
 const DEFAULT_TUNING = {
     bottomSafe: 12,      // 底部留白，容器高度百分比
     maxWidth: 88,        // 内容最大宽度，容器宽度百分比
+    cameraMode: 'center', // 长句相机：center 居中缩放 / auto 智能相机 / follow 始终跟随
     fontScale: 1,        // 叠加在宿主字号上的倍率
     rowGap: 0.34,        // 行间距（em，按假名行字号）
     wordGap: 0.42,       // 词间距（em）
@@ -64,10 +65,17 @@ const numberSetting = (values, key, fallback) => {
 const booleanSetting = (values, key, fallback) =>
     typeof values?.[key] === 'boolean' ? values[key] : fallback;
 
+/** 取一个枚举设置值；不在允许列表里时回退默认值。 */
+const enumSetting = (values, key, allowed, fallback) => {
+    const raw = String(values?.[key] ?? '');
+    return allowed.includes(raw) ? raw : fallback;
+};
+
 /** 从宿主设置里读出整套外观/动画参数。 */
 const readTuning = (values) => ({
     bottomSafe: numberSetting(values, 'bottomSafe', DEFAULT_TUNING.bottomSafe),
     maxWidth: numberSetting(values, 'maxWidth', DEFAULT_TUNING.maxWidth),
+    cameraMode: enumSetting(values, 'cameraMode', ['center', 'auto', 'follow'], DEFAULT_TUNING.cameraMode),
     fontScale: numberSetting(values, 'fontScale', DEFAULT_TUNING.fontScale),
     rowGap: numberSetting(values, 'rowGap', DEFAULT_TUNING.rowGap),
     wordGap: numberSetting(values, 'wordGap', DEFAULT_TUNING.wordGap),
@@ -196,6 +204,24 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
     let needsPaint = true;
     /** @type {{ x1: number, y1: number, x2: number, y2: number, unitIndex: number }[]} */
     let links = [];
+    /** 间奏行的圆点（renderPellets 填充）；paint 里按间奏进度逐个点亮。 */
+    let pelletDots = [];
+    /** 当前间奏行的时间跨度（renderLine 填充）。 */
+    let pelletSpan = { start: 0, end: 0 };
+    /**
+     * 相机状态：stack 在 root 里被 fitToWidth 后仍可能超宽（缩放下限 0.5），
+     * 相机水平平移把「正在唱的词」带回视野。
+     *
+     * center：永远居中，不平移（现状）。
+     * auto：本行装得下就居中；装不下（缩放已到下限还在溢出）才进入跟随。
+     * follow：无论是否溢出都跟随正在唱的词。
+     *
+     * 相机用弹簧缓动逐帧逼近目标，停止条件是误差小于半像素——
+     * 逐帧只改一个 transform（GPU 合成），不触发布局。
+     */
+    let camera = { x: 0, target: 0, active: false };
+    /** 本行是否真的溢出了（auto 模式的开关判据，renderLine 时算好）。 */
+    let lineOverflows = false;
     let renderedKey = '';
     let renderedTime = Number.NaN;
     let renderedTheme = '';
@@ -281,6 +307,10 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         const lines = view();
         const line = index >= 0 && index < lines.length ? lines[index] : null;
         clearRows();
+        // 换行：目标归零但保留当前位置，让相机平滑滑回左端（弹簧缓动），
+        // 而不是瞬间跳变——上一行唱到右端时，硬切回左端非常突兀。
+        camera.target = 0;
+        lineOverflows = false;
         renderedKey = `line:${index}`;
         // 记住这次重建时的显示状态：免得 onChange 因为"状态没同步"反复重建。
         renderedShowText = ctx.getDisplay().showText !== false;
@@ -294,6 +324,7 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         const built = buildUnits(line, folium.lyrics, annotationOf(line));
         const units = built.units;
         if (units.length === 0) return;
+        pelletSpan = { start: 0, end: 0 };
 
         const theme = ctx.getTheme();
         const display = ctx.getDisplay();
@@ -304,6 +335,8 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         // 改成每个词一个圆角胶囊——既提示"这里有节奏"，又不至于满屏点号。
         const readable = units.some((unit) => READABLE_JP.test(String(unit.jp ?? '').replace(/[ー・]/gu, '')));
         if (!readable) {
+            // 记下这行间奏的时间跨度：圆点逐个点亮的进度按它算。
+            pelletSpan = { start: line.startTime ?? 0, end: line.endTime ?? 0 };
             renderPellets(units.length, theme, scale);
             return;
         }
@@ -467,16 +500,18 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         state.units = [];
         state.unitCount = count;
         links = [];
+        pelletDots = [];
 
-        // 设置里关掉间奏胶囊时，这一行就什么都不画（只清空上一条）。
+        // 设置里关掉间奏显示时，这一行就什么都不画（只清空上一条）。
         if (!tuning.pelletEnabled) return;
 
+        // 间奏点回归宿主字幕的原生样式：小圆点，不送模型注解、不参与连线；
+        // 但保留宿主原本的行为——随间奏推进逐个点亮。
         const font = BASE_FONT * scale * tuning.fontScale;
-        const pillWidth = Math.round(font * 0.42);
-        const pillHeight = Math.round(font * 0.16);
-        const gap = Math.round(font * 0.3);
+        const dotSize = Math.max(6, Math.round(font * 0.14));
+        const gap = Math.round(font * 0.42);
 
-        // 借用假名行那一格来放胶囊：它是最上面/最居中的一行，且已存在。
+        // 借用假名行那一格来放圆点：它是最上面/最居中的一行，且已存在。
         const row = boxes.kana;
         row.style.display = 'flex';
         row.style.gridTemplateColumns = 'none';
@@ -484,21 +519,24 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         row.style.alignItems = 'center';
         row.style.gap = `${gap}px`;
 
-        // 胶囊个数过多时（长间奏被切成几十个点）会铺满整屏，截断到上限。
-        const shown = Math.min(count, 24);
+        // 点数过多时（长间奏被切成几十个点）会铺满整屏，截断到上限。
+        const shown = Math.min(count, 12);
+        /** @type {HTMLElement[]} 逐帧按各自 unit 的进度点亮的圆点。 */
+        pelletDots = [];
         for (let index = 0; index < shown; index += 1) {
-            const pill = document.createElement('span');
-            pill.style.cssText = [
+            const dot = document.createElement('span');
+            dot.style.cssText = [
                 'display:block',
-                `width:${pillWidth}px`,
-                `height:${pillHeight}px`,
-                `border-radius:${tuning.capsuleRadius}px`,
+                `width:${dotSize}px`,
+                `height:${dotSize}px`,
+                'border-radius:50%',
                 `background:${theme.secondaryColor}`,
-                // 跟词背景同一个不透明度旋钮，但胶囊行是唯一内容，给足可见度。
-                `opacity:${Math.max(0.15, Math.min(1, tuning.capsuleAlpha / 40))}`,
+                // 未点亮的底噪透明度；点亮后由 paint() 提到 0.8。
+                'opacity:0.25',
                 'transition:none',
             ].join(';');
-            row.appendChild(pill);
+            row.appendChild(dot);
+            pelletDots.push(dot);
         }
     }
 
@@ -527,6 +565,7 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
      * 不进逐帧路径。
      */
     function fitToWidth(scale) {
+        lineOverflows = false;
         if (state.unitCount === 0) return;
         const gapBase = Math.round(BASE_FONT * scale * tuning.fontScale * tuning.wordGap);
         // 冒烟测试的 DOM 桩没有 getComputedStyle / 布局引擎，跳过缩放。
@@ -558,8 +597,9 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
             stack.style.columnGap = `${Math.round(gapBase * factor)}px`;
         };
 
-        // 下限 0.5：再小就不是能读的歌词了。放不下宁可稍微出框，
-        // 也不要缩成看不清的小字。
+        // 下限 0.5：再小就不是能读的歌词了。缩到下限还放不下时，
+        // 不再硬撑着出框，而是记下溢出标记：长句交给相机（cameraMode）平移取景，
+        // 短句场景（相机关闭）维持原来的出框裁切行为。
         const MIN = 0.5;
         let factor = 1;
         apply(factor);
@@ -578,6 +618,21 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
             factor = next;
             apply(factor);
         }
+
+        // 收敛后量一次真实宽度：到下限还装不下 = 本行溢出。
+        if (tuning.cameraMode !== 'center') {
+            const finalWidth = stack.scrollWidth;
+            lineOverflows = finalWidth > avail + 1;
+            // 溢出时改为左对齐：从左端起播、随演唱向右平移（相机）。
+            // 注意必须改 **root** 的 justify-content：root 是 flex 容器，
+            // 溢出时是「stack 盒子」被它居中（实测盒子左缘算到 -133px），
+            // stack 自己的 justify-content 只管盒内轨道，管不到盒子本身。
+            if (lineOverflows) {
+                root.style.justifyContent = 'flex-start';
+            } else {
+                root.style.justifyContent = 'center';
+            }
+        }
     }
 
     /** 量每个单元在各行的视觉中心，生成相邻行之间的连线。 */
@@ -593,6 +648,12 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         if (state.unitCount === 0) return;
         const base = root.getBoundingClientRect();
         if (!base.width) return;
+
+        // 相机平移会跟着 getBoundingClientRect 走：量的必须是「未平移」的
+        // 布局位置，否则平移过程中量出的连线端点会带着偏移，随时间漂移。
+        // 量之前把 transform 摘掉，量完恢复（相机下一帧会继续推进）。
+        const savedTransform = stack.style.transform;
+        stack.style.transform = '';
 
         // 先量出每行每个 span 的中心（行内列序号 → 坐标）。
         /** @type {Record<string, {x:number,y:number}[]>} */
@@ -687,6 +748,103 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
                 }
             }
         }
+
+        // 恢复相机平移（见函数开头）。
+        stack.style.transform = savedTransform;
+    }
+
+    /**
+     * 逐帧相机：把「正在唱的词」的水平中心带回可视区。
+     *
+     * 目标偏移 = clamp(中心 - 可视中心, [0, 溢出量])，再叠加根 padding 的
+     * 几何偏差用实测的 stack 盒子位置校准。弹簧缓动，收敛后停更 transform。
+     */
+    function updateCamera() {
+        const mode = tuning.cameraMode;
+        if (mode === 'center' || state.unitCount === 0) return;
+        const shouldRun = mode === 'follow' || lineOverflows;
+        if (!shouldRun) {
+            // 不需要相机：目标归零，走底下弹簧平滑滑回原位。
+            camera.target = 0;
+            camera.active = true;
+            const delta = camera.target - camera.x;
+            if (Math.abs(delta) < 0.5) {
+                if (camera.x !== 0) {
+                    camera.x = 0;
+                    stack.style.transform = '';
+                }
+                return;
+            }
+            camera.x += delta * 0.18;
+            stack.style.transform = `translateX(${-camera.x}px)`;
+            return;
+        }
+
+        const rootStyle = getComputedStyle(root);
+        const avail = root.clientWidth
+            - (parseFloat(rootStyle.paddingLeft) || 0)
+            - (parseFloat(rootStyle.paddingRight) || 0);
+        const natural = stack.scrollWidth;
+        const overflow = Math.max(0, natural - avail);
+        if (overflow <= 1) {
+            // 行其实装得下（字号缩放生效 / 短行）：目标归零，
+            // 走底下统一的弹簧逻辑平滑滑回原位。
+            camera.target = 0;
+            camera.active = true;
+            const delta = camera.target - camera.x;
+            if (Math.abs(delta) < 0.5) {
+                if (camera.x !== 0) {
+                    camera.x = 0;
+                    stack.style.transform = '';
+                }
+                return;
+            }
+            camera.x += delta * 0.18;
+            stack.style.transform = `translateX(${-camera.x}px)`;
+            return;
+        }
+
+        // 正在唱的词：取第一个 progress ∈ (0,1) 的；没有正在唱的（间奏）
+        // 就留在原地，不动相机。
+        let focusCenter = null;
+        const time = ctx.lyricTime.get();
+        for (let index = 0; index < state.unitCount; index += 1) {
+            const unit = state.units[index];
+            if (!unit) continue;
+            const progress = unitProgress(unit, time);
+            if (progress > 0 && progress < 1) {
+                const span = state.spans.kana?.[index];
+                if (!span) continue;
+                const rect = span.getBoundingClientRect();
+                const base = stack.getBoundingClientRect();
+                if (!rect.width) continue;
+                focusCenter = rect.left + rect.width / 2 - base.left;
+                break;
+            }
+        }
+
+        if (focusCenter === null) {
+            // 没有正在唱的词（间奏/暂停）：保持当前目标，不动相机。
+        } else {
+            // 溢出行是左对齐摆放的（见 fitToWidth）：焦点词在屏幕上的位置
+            // = focusCenter - x（stack 左缘贴住可视区左缘）。要让它落在
+            // 可视区中心，解出 x = focusCenter - avail/2，clamp 到 [0, overflow]。
+            const desired = focusCenter - avail / 2;
+            camera.target = Math.max(0, Math.min(overflow, desired));
+        }
+
+        if (!camera.active) camera.active = true;
+        // 弹簧缓动：每帧走剩余距离的 18%，半像素内认为到位。
+        const delta = camera.target - camera.x;
+        if (Math.abs(delta) < 0.5) {
+            if (camera.x !== camera.target) {
+                camera.x = camera.target;
+                stack.style.transform = `translateX(${-camera.x}px)`;
+            }
+            return;
+        }
+        camera.x += delta * 0.18;
+        stack.style.transform = `translateX(${-camera.x}px)`;
     }
 
     /** 逐帧：画光束并把词点亮。 */
@@ -708,10 +866,27 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         painter.clearRect(0, 0, width, height);
 
         const theme = ctx.getTheme();
+        // 间奏圆点：随间奏推进逐个点亮（保留宿主原本的行为）。
+        if (pelletDots.length > 0 && pelletSpan.end > pelletSpan.start) {
+            const total = pelletSpan.end - pelletSpan.start;
+            const lit = Math.floor(((time - pelletSpan.start) / total) * pelletDots.length);
+            for (let index = 0; index < pelletDots.length; index += 1) {
+                const want = index < lit ? '0.8' : '0.25';
+                if (pelletDots[index].style.opacity !== want) {
+                    pelletDots[index].style.opacity = want;
+                }
+            }
+        }
+        // 相机平移补偿：连线坐标是「未平移」的布局坐标（rebuildLinks 摘过
+        // transform），而 canvas 不跟着 stack 动——画的时候必须减掉当前
+        // 相机偏移，否则词被移走了、连线还留在原地（实测漂移的根因）。
+        const camX = camera.active ? camera.x : 0;
         for (const link of links) {
             const unit = state.units[link.unitIndex];
             if (!unit) continue;
             const progress = unitProgress(unit, time);
+            const x1 = link.x1 - camX;
+            const x2 = link.x2 - camX;
             painter.save();
             if (progress <= 0) {
                 painter.globalAlpha = Math.max(0, Math.min(1, tuning.linkAlphaFuture / 100));
@@ -725,7 +900,7 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
                 // 正在唱：默认画流动的渐变光带，关掉就用纯色（省一点重绘）。
                 painter.globalAlpha = 0.55 + 0.45 * Math.sin(Math.PI * progress);
                 if (tuning.linkFlow) {
-                    const gradient = painter.createLinearGradient(link.x1, link.y1, link.x2, link.y2);
+                    const gradient = painter.createLinearGradient(x1, link.y1, x2, link.y2);
                     gradient.addColorStop(0, theme.accentColor);
                     gradient.addColorStop(0.5, theme.primaryColor);
                     gradient.addColorStop(1, theme.accentColor);
@@ -740,8 +915,8 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
                 }
             }
             painter.beginPath();
-            painter.moveTo(link.x1, link.y1);
-            painter.lineTo(link.x2, link.y2);
+            painter.moveTo(x1, link.y1);
+            painter.lineTo(x2, link.y2);
             painter.stroke();
             painter.restore();
         }
@@ -821,6 +996,9 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
 
         const time = ctx.lyricTime.get();
         if (time === renderedTime && !needsPaint) return;
+        // 相机在 paint 之前跑：transform 先到位，连线坐标（相对 root 量，
+        // 与 transform 无关，因为 canvas 不在 stack 里）保持正确。
+        updateCamera();
         paint();
         renderedTime = time;
         needsPaint = false;
