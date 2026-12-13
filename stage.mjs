@@ -24,6 +24,12 @@ const ALPHA_FUTURE = 0.18;
 const ALPHA_PAST = 0.26;
 
 /**
+ * 含平假名/片假名/汉字/拉丁字母——即"真的能读"的字符。
+ * 纯标点行（「......」「ーーー」「♪」）不含这些，画成胶囊而不是文字。
+ */
+const READABLE_JP = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}A-Za-z]/u;
+
+/**
  * 挂载一次。
  * @param {any} folium
  * @param {HTMLElement} container
@@ -204,6 +210,16 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         const theme = ctx.getTheme();
         const display = ctx.getDisplay();
         const scale = display.lyricsFontScale;
+
+        // 纯标点行（「......」「ーーー」这类间奏占位）没有可读内容：
+        // 不送 AI（见 annotate.mjs 的 isAnnotatable），也不画三行文字和连线，
+        // 改成每个词一个圆角胶囊——既提示"这里有节奏"，又不至于满屏点号。
+        const readable = units.some((unit) => READABLE_JP.test(String(unit.jp ?? '').replace(/[ー・]/gu, '')));
+        if (!readable) {
+            renderPellets(units.length, theme, scale);
+            return;
+        }
+
         const fontFamily = folium.theme.resolveFontStack(theme);
         const translationFamily = folium.theme.resolveTranslationFontStack(theme);
         const weight = folium.theme.resolveFontWeight(theme, 600);
@@ -328,6 +344,61 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         ].join('|');
         renderedColors = colorKey();
         renderedShowText = ctx.getDisplay().showText !== false;
+    }
+
+    /**
+     * 纯标点行（「......」「ーーー」这类间奏占位）的画法。
+     *
+     * 这类行没有可读文字，三行对照与连线都无从谈起，送去模型也只是空耗
+     * token。改为每个词一个圆角胶囊，只画一行，不画连线——既有节奏感，
+     * 又不会把满屏点号铺开。
+     *
+     * @param {number} count 词数
+     * @param {any} theme 宿主主题
+     * @param {number} scale 宿主歌词字号倍率
+     */
+    function renderPellets(count, theme, scale) {
+        // 清掉所有行的内容与映射，避免上一行的残留参与连线。
+        for (const key of ALL_ROWS) {
+            boxes[key].replaceChildren();
+            boxes[key].style.display = 'none';
+            state.spans[key] = [];
+            state.phases[key] = [];
+            state.spanUnit[key] = null;
+        }
+        state.cnGroups = null;
+        state.units = [];
+        state.unitCount = count;
+        links = [];
+
+        const font = BASE_FONT * scale;
+        const pillWidth = Math.round(font * 0.42);
+        const pillHeight = Math.round(font * 0.16);
+        const gap = Math.round(font * 0.3);
+
+        // 借用假名行那一格来放胶囊：它是最上面/最居中的一行，且已存在。
+        const row = boxes.kana;
+        row.style.display = 'flex';
+        row.style.gridTemplateColumns = 'none';
+        row.style.justifyContent = 'center';
+        row.style.alignItems = 'center';
+        row.style.gap = `${gap}px`;
+
+        // 胶囊个数过多时（长间奏被切成几十个点）会铺满整屏，截断到上限。
+        const shown = Math.min(count, 24);
+        for (let index = 0; index < shown; index += 1) {
+            const pill = document.createElement('span');
+            pill.style.cssText = [
+                'display:block',
+                `width:${pillWidth}px`,
+                `height:${pillHeight}px`,
+                'border-radius:999px',
+                `background:${theme.secondaryColor}`,
+                'opacity:0.55',
+                'transition:none',
+            ].join(';');
+            row.appendChild(pill);
+        }
     }
 
     /**

@@ -11,9 +11,20 @@ const ENDPOINT = 'https://api.deepseek.com/chat/completions';
 const CACHE_PREFIX = 'kotonoha:ann:v4:';
 const CACHE_LIMIT = 100;
 
-/** 这行歌词是否值得送 AI（没有日文原文或没有中文译文时没法对齐三行）。 */
+/** 含平假名/片假名/汉字/拉丁字母——即"真的能读"的字符。 */
+const READABLE = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}A-Za-z]/u;
+
+/**
+ * 这行歌词是否值得送 AI。
+ *
+ * 没有日文原文或没有中文译文时没法对齐三行；此外**纯标点行**（如「......」
+ * 「ーーー」「♪♪」这类间奏占位）也不该送去：模型对它们没有可分词的内容，
+ * 只会白白消耗一次请求的 token。这类行由渲染层画成胶囊，不走注解。
+ */
 function isAnnotatable(text, translation) {
-    return Boolean(text && text.trim() && translation && translation.trim());
+    if (!text || !text.trim() || !translation || !translation.trim()) return false;
+    // 去掉长音符与中点再看有没有可读字符：「ーーー」「・・・」同样不该送。
+    return READABLE.test(text.replace(/[ー・]/gu, ''));
 }
 
 /**
