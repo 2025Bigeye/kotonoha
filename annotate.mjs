@@ -7,7 +7,8 @@
 // `folium.secrets`（系统凭据库加密，不落进普通设置值）。
 
 const ENDPOINT = 'https://api.deepseek.com/chat/completions';
-const CACHE_PREFIX = 'kotonoha:ann:v1:';
+// v2：显示单元改为宿主文节分词（词级），词数变了，v1 的缓存不再适用。
+const CACHE_PREFIX = 'kotonoha:ann:v4:';
 const CACHE_LIMIT = 100;
 
 /** 这行歌词是否值得送 AI（没有日文原文或没有中文译文时没法对齐三行）。 */
@@ -87,29 +88,37 @@ function pruneCache() {
     }
 }
 
-/** 组装系统提示：严格 JSON、词数必须一致。 */
-const SYSTEM_PROMPT = [
+/** 组装系统提示：严格 JSON、日文词数必须一致、中文由模型自己分词排序。 */
+export const SYSTEM_PROMPT = [
     '你是日语歌词解析器，只输出 JSON，不输出任何解释或代码块标记。',
-    '输入一行日文歌词与整句中文译文。输出为：',
-    '{"words":[{"kana":"该词的平假名读音","romaji":"该词的罗马音","cn":"该词含义对应的中文片段","order":该片段在中文句子里的顺序号}]}',
+    '输入一行日文歌词（已按词切好）与整句中文译文。输出为：',
+    '{"ja":[{"kana":"该词的平假名读音","romaji":"该词的罗马音"}],"zh":[{"text":"一个中文词组","ja":[该词组对应的日文词下标]}]}',
     '规则：',
-    '1. words 的数量必须与给定的 words 数组长度完全相等，顺序与日文词一一对应，不得合并或拆分。',
-    '2. 已有的假名或假名化片段原样保留，只给汉字部分补读音；不得把整个词改成汉字。',
-    '3. cn 是这个词的含义对应的中文片段。可以是为空串（助词、语尾、纯语法成分）。',
-    '4. **中文语序与日文不同**：日语是主宾谓（动词在句末），中文是主谓宾（动词在中间）。',
-    '   所以 order 是这个片段在中文句子里应有的位置（从 1 开始，按中文语序编号），',
-    '   不要把 order 写成日文词的序号。例如「君の声が聞こえる」→ 君の(order 1) 声が(order 2) 聞こえる(order 3 但中文是「听得见(3)」放最后)',
-    '   实际例子：日语「君の声が聞こえる」中文「听得见你的声音」，正确 order 是：',
-    '   君の=2(你的) 声が=3(声音) 聞こえる=1(听得见)。',
-    '5. 把所有非空 cn 按 order 升序拼接，应大致等于原译文。',
-    '6. 多个词可以共用同一个 order（中文里合并成一个片段时），也可以跳号。',
+    '1. ja 的数量必须与给定的 words 数组长度完全相等，顺序与日文词一一对应，不得合并或拆分。',
+    // kana 必须是**全平假名**。真实环境踩到过：模型把「何かも」原样返回，
+    // 「考えなくても」也保留汉字，导致假名行与原文行一字不差、整行失去意义。
+    '2. kana 必须是这个词的**完整平假名读音**，不允许保留汉字、不允许夹杂汉字。',
+    '   例：「何かも」→「なにかも」，「考えなくても」→「かんがえなくても」，「鯨」→「くじら」。',
+    '   片假名词（如「カーテン」）写成平假名「かーてん」。数字也写成读音。',
+    '   即便原词全是汉字，也必须给出平假名，不得原样返回。',
+    // 实测模型会给「くじらが」返回 "kuji ga ga"：多了空格还把助词写了两遍。
+    '3. romaji 是这个词的完整罗马音，**词内不要加空格**，也不要重复助词。',
+    '   例：「くじらが」→「kujiraga」；「なにかも」→「nanikamo」。',
+    // 中文改成"主序"：由模型直接排中文词序，不再让它填 order 数字。
+    // 实测：让模型给 order 时它把「耳鸣声」标成 1、「鲸」标成 2，整句中文顺序反了。
+    '4. zh 是译文的中文分词，**数组顺序就是中文语序**，直接按读起来的中文顺序排列。',
+    '   每个词组用 ja 写出它对应哪几个日文词的下标（从 0 开始，可多个）。',
+    '   例：日文词 ["鯨が","鳴くような","耳鳴りが"]、译文「鲸鸣般的耳鸣」→',
+    '   zh = [{"text":"鲸鸣般的","ja":[0,1]},{"text":"耳鸣声","ja":[2]}]。',
+    '5. 每个日文下标最多出现在一个 zh 词组里。助词、语尾等没有独立中文意思的词可以不被引用。',
+    '6. 把所有 zh 的 text 按数组顺序拼接，应大致等于原译文，不要漏字。',
 ].join('\n');
 
 /**
  * 请求一行歌词的注解。
  * @param {{ apiKey: string, model: string }} credentials
  * @param {{ text: string, translation: string, kanaHint: string, words: string[] }} payload
- * @returns {Promise<{ kana: string, romaji: string, cn: string }[]>}
+ * @returns {Promise<{ ja: { kana: string, romaji: string }[], zh: { text: string, ja: number[] }[] }>}
  */
 async function requestLine(fetchImpl, credentials, payload) {
     const user = [
@@ -145,15 +154,39 @@ async function requestLine(fetchImpl, credentials, payload) {
     const content = body?.choices?.[0]?.message?.content;
     if (typeof content !== 'string') throw new Error('deepseek-empty-content');
     const parsed = JSON.parse(stripFence(content));
-    const words = Array.isArray(parsed?.words) ? parsed.words : [];
-    if (words.length !== payload.words.length) throw new Error('deepseek-word-count');
-    return words.map((word, index) => ({
-        kana: String(word?.kana ?? ''),
-        romaji: String(word?.romaji ?? ''),
-        cn: String(word?.cn ?? ''),
-        // 中文语序号；缺失时按日文顺序兜底（同一位置）。
-        order: Number.isFinite(Number(word?.order)) ? Number(word.order) : index + 1,
-    }));
+    const ja = Array.isArray(parsed?.ja) ? parsed.ja : [];
+    if (ja.length !== payload.words.length) throw new Error('deepseek-word-count');
+    const zhRaw = Array.isArray(parsed?.zh) ? parsed.zh : [];
+    if (zhRaw.length === 0) throw new Error('deepseek-no-zh');
+
+    // 校验中文分组：下标必须在范围内、不得重复引用同一个日文词。
+    const used = new Set();
+    const zh = [];
+    for (const group of zhRaw) {
+        const text = String(group?.text ?? '').trim();
+        if (!text) continue;
+        const indexes = Array.isArray(group?.ja) ? group.ja : [];
+        const picked = [];
+        for (const value of indexes) {
+            const index = Number(value);
+            if (!Number.isInteger(index) || index < 0 || index >= ja.length) continue;
+            if (used.has(index)) continue;
+            used.add(index);
+            picked.push(index);
+        }
+        // 一个中文词组至少要对应一个日文词，否则连线无处可落。
+        if (picked.length === 0) continue;
+        zh.push({ text, ja: picked });
+    }
+    if (zh.length === 0) throw new Error('deepseek-zh-unmapped');
+
+    return {
+        ja: ja.map((word) => ({
+            kana: String(word?.kana ?? ''),
+            romaji: String(word?.romaji ?? '').replace(/\s+/gu, ''),
+        })),
+        zh,
+    };
 }
 
 /** 模型偶尔会包 ```json 代码块，去掉它再解析。 */

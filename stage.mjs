@@ -196,7 +196,9 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
         // 宿主在某些情形（设置弹窗盖住播放页、播放页不可见）要求模组不画歌词字。
         if (!renderedShowText) return;
 
-        const units = buildUnits(line, folium.lyrics, annotationOf(line));
+        // buildUnits 现在同时给出「日文语序的词」和「已排好中文语序的片段分组」。
+        const built = buildUnits(line, folium.lyrics, annotationOf(line));
+        const units = built.units;
         if (units.length === 0) return;
 
         const theme = ctx.getTheme();
@@ -263,32 +265,17 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
             put('romaji', units.map((unit) => makeSpan(unit.romaji, 'romaji')));
             state.spanUnit.romaji = units.map((_, i) => i);
 
-            // 中文行按 order 独立排序：日语主宾谓、中文主谓宾，语序本来就不同。
+            // 中文行单独成行，中文语序由模型直接给出（cnGroups 已是中文顺序），
+            // 不再让模型填 order 数字再排序：真实环境踩到过模型把「耳鸣声」标成 1、
+            // 「鲸」标成 2，整句中文直接反了。
             //
-            // 但**不能**和日文共用一个词一个格子：宿主的日文常细到音拍，
-            // 实测「きっともう何かも考えなくてもいいよ」是 17 个词，其中 11 个
-            // 的中文是空串（助词、语尾）。那些格子有列宽却没字，既把中文撑得
-            // 稀稀拉拉，又把连线引到空白处。所以这里只保留真的有字的片段，
-            // 按 order 排成自己的一串，并记下每个片段来自哪些日文词。
-            /** @type {{ order: number, text: string, unitIndexes: number[] }[]} */
-            const cnGroups = [];
-            units.forEach((unit, index) => {
-                const text = String(unit.cn ?? '').trim();
-                if (!text) return;
-                const order = Number(unit.order) || index + 1;
-                // 同一个 order 视为中文里的一段，多个日文词并进去。
-                const same = cnGroups.find((group) => group.order === order);
-                if (same) {
-                    same.unitIndexes.push(index);
-                    if (!same.text.includes(text)) same.text += text;
-                } else {
-                    cnGroups.push({ order, text, unitIndexes: [index] });
-                }
-            });
-            cnGroups.sort((a, b) => a.order - b.order);
+            // 也**不能**和日文共用一个词一个格子：中文片段常常覆盖多个日文词
+            // （「鲸鸣般的」= 鯨が + 鳴くような），共列会留下大量空格子，
+            // 既把中文撑得稀稀拉拉，又把连线引到没有字的地方。
+            const cnGroups = built.cnGroups;
             state.cnGroups = cnGroups;
             state.spans.cn = cnGroups.map((group) => makeSpan(group.text, 'cn'));
-            // 每个片段点亮时机取它第一个来源词。
+            // 每个片段的点亮时机取它覆盖的第一个日文词。
             state.spanUnit.cn = cnGroups.map((group) => group.unitIndexes[0]);
             const cnBox = boxes.cn;
             cnBox.style.display = 'flex';

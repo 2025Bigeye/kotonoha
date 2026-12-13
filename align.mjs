@@ -20,22 +20,15 @@
  */
 export function splitWords(line, segmentWords) {
     const words = Array.isArray(line.words) ? line.words : [];
-    if (words.length > 1) {
-        return words.map((word) => ({
-            text: word.text,
-            start: word.startTime,
-            end: word.endTime,
-        }));
-    }
-
-    // 整行只有一个 word（宿主给"没有逐词时间"的行就是这么表示的）：再按分词切开，
-    // 按字符数把这一段时间摊给每个片段。
-    const only = words[0];
-    const start = only ? only.startTime : line.startTime;
-    const end = only ? only.endTime : line.endTime;
     const text = line.fullText ?? '';
     if (!text) return [];
 
+    // 显示粒度优先用宿主的文节分词（ICU），它给的是**词**；
+    // 而 `line.words` 常常是逐字/逐音拍（实测「鯨が鳴くような耳鳴りが」被切成
+    // 鯨/が/鳴/く/よ/う/な/耳/鳴/り/が 共 11 个单字，而 segmentWords 给的是
+    // 鯨が / 鳴くような / 耳鳴りが 三个词）。以前优先取 words，等于主动丢掉
+    // 了好句子，中文也只能跟着被拆碎。
+    /** @type {string[]} */
     let segments = [];
     try {
         segments = segmentWords({ fullText: text, wordSegments: line.wordSegments })
@@ -44,9 +37,70 @@ export function splitWords(line, segmentWords) {
     } catch {
         segments = [];
     }
-    if (segments.length === 0) segments = [text];
 
-    return distributeByChars(segments, start, end);
+    // 分词不可用（宿主版本差异、纯标点行等）时退回宿主 words 的切分。
+    if (segments.length === 0) {
+        if (words.length > 1) {
+            return words.map((word) => ({
+                text: word.text,
+                start: word.startTime,
+                end: word.endTime,
+            }));
+        }
+        const only = words[0];
+        return distributeByChars(
+            [text],
+            only ? only.startTime : line.startTime,
+            only ? only.endTime : line.endTime,
+        );
+    }
+
+    // 时间戳只能来自 `line.words`。分词片段与 words 的边界不重合，
+    // 所以按"字符偏移 → 时间"线性插值：把 words 拼成一条时间轴，
+    // 再对每个分词的起止字符偏移取样。
+    const marks = [];
+    let offset = 0;
+    for (const word of words) {
+        const wordText = String(word.text ?? '');
+        const from = offset;
+        offset += wordText.length;
+        marks.push({
+            from,
+            to: offset,
+            start: Number(word.startTime) || 0,
+            end: Number(word.endTime) || 0,
+        });
+    }
+    const firstMark = marks[0];
+    const lastMark = marks[marks.length - 1];
+    const fallbackStart = firstMark ? firstMark.start : (Number(line.startTime) || 0);
+    const fallbackEnd = lastMark ? lastMark.end : (Number(line.endTime) || 0);
+
+    /** 某个字符偏移处的时间；落在哪个 word 里就在那个 word 内线性插值。 */
+    const timeAt = (target) => {
+        if (marks.length === 0) return null;
+        for (const mark of marks) {
+            if (target >= mark.from && target <= mark.to) {
+                const span = Math.max(1e-6, mark.to - mark.from);
+                return mark.start + (mark.end - mark.start) * ((target - mark.from) / span);
+            }
+        }
+        return null;
+    };
+
+    let cursor = 0;
+    return segments.map((segment) => {
+        const from = cursor;
+        cursor += String(segment).length;
+        const to = cursor;
+        const start = timeAt(from);
+        const end = timeAt(to);
+        return {
+            text: segment,
+            start: start ?? fallbackStart,
+            end: end ?? fallbackEnd,
+        };
+    });
 }
 
 /**
@@ -106,28 +160,37 @@ export function rubyTokensOf(line) {
  *
  * @param {any} line 宿主 FoliumLine
  * @param {{ segmentWords: (line: any) => any[] }} helpers 宿主歌词助手
- * @param {{ words?: { kana: string, romaji: string, cn: string }[] } | { kana: string, romaji: string, cn: string }[] | null} annotation
- *        注解；可以是 `{ words: [...] }`，也可以直接是逐词数组。与分词结果长度不等视为无效。
- * @returns {Unit[]}
+ * @param {any} annotation 注解。两种形态都接受：
+ *        - 新版 `{ ja: [{kana, romaji}], zh: [{text, ja: [索引]}] }`：**中文是主序**，
+ *          每个中文词组自己声明覆盖哪些日文词，不再需要 order 数字。
+ *          真实环境踩到过：让模型给 order 数字时它会把「耳鸣声」标成 1、
+ *          「鲸」标成 2，整句中文顺序直接反了；改成由模型直接排中文词序后不再出错。
+ *        - 旧版逐词数组（内置示例仍在用）：每项带 `cn` 与 `order`。
+ * @returns {{ units: Unit[], cnGroups: { text: string, unitIndexes: number[] }[] }}
+ *          units 按日文语序；cnGroups 已按中文语序排好。
  */
 export function buildUnits(line, helpers, annotation) {
     const tokens = splitWords(line, helpers.segmentWords);
-    if (tokens.length === 0) return [];
+    if (tokens.length === 0) return { units: [], cnGroups: [] };
 
     const rubies = rubyTokensOf(line);
     // 宿主 ruby 是按 host word 索引的。只有 token 与 host word 一一对应时
     // （即 splitWords 走了 line.words 分支）才能按下标取，否则会把整行读音贴到第一个词上。
     const wordCount = Array.isArray(line.words) ? line.words.length : 0;
     const rubyAligned = wordCount > 1 && wordCount === tokens.length;
-    // 两种形态都接受：{ words: [...] } 或直接是数组。
-    const annotated = Array.isArray(annotation)
+
+    /** 新格式的日文词表：{ ja: [{kana, romaji}], zh: [{text, ja: [索引]}] }。 */
+    const jaWords = Array.isArray(annotation?.ja) ? annotation.ja : null;
+    /** 旧格式（逐词数组，可能包在 { words } 里）：每项带 cn 与 order。 */
+    const legacy = Array.isArray(annotation)
         ? annotation
         : Array.isArray(annotation?.words)
             ? annotation.words
             : null;
+    const annotated = jaWords ?? legacy;
     const annotationFits = Boolean(annotated) && annotated.length === tokens.length;
 
-    return tokens.map((token, index) => {
+    const units = tokens.map((token, index) => {
         const hostRuby = rubyAligned ? rubies[index]?.ruby || '' : '';
         if (annotationFits) {
             const word = annotated[index];
@@ -138,10 +201,9 @@ export function buildUnits(line, helpers, annotation) {
                 // 宿主 ruby 优先于 AI 生成的假名：它是歌词源自己带的，更可信。
                 kana: hostRuby || word.kana || token.text,
                 romaji: word.romaji || '',
-                cn: word.cn || '',
-                // 中文语序号：日语 SOV、中文 SVO，语序不同，中文行要按这个号重排。
-                // 只接受正的有限数字；null / '' / 'abc' / 0 都视为缺失并回退日文顺序。
-                order: parseOrder(word.order, index),
+                // cn 由下面的分组统一回填（同一个中文片段可能覆盖多个日文词）。
+                cn: '',
+                order: index + 1,
             };
         }
         // 降级：只有原文与（可能的）宿主注音；罗马音用宿主整行 romanization 另画。
@@ -155,6 +217,51 @@ export function buildUnits(line, helpers, annotation) {
             order: index + 1,
         };
     });
+
+    /**
+     * 中文词组，已按中文语序排好。
+     * 新格式直接取 `zh`；旧格式按 order 归并。
+     * @type {{ text: string, unitIndexes: number[] }[]}
+     */
+    const cnGroups = [];
+    if (annotationFits && Array.isArray(annotation?.zh)) {
+        for (const group of annotation.zh) {
+            const text = String(group?.text ?? '').trim();
+            if (!text) continue;
+            const indexes = Array.isArray(group?.ja) ? group.ja : [];
+            const valid = indexes
+                .map((value) => Number(value))
+                .filter((value) => Number.isInteger(value) && value >= 0 && value < units.length);
+            if (valid.length === 0) continue;
+            cnGroups.push({ text, unitIndexes: valid });
+        }
+    } else if (annotationFits && legacy) {
+        const byOrder = new Map();
+        units.forEach((unit, index) => {
+            const word = legacy[index];
+            const text = String(word?.cn ?? '').trim();
+            if (!text) return;
+            const order = parseOrder(word.order, index);
+            const existing = byOrder.get(order);
+            if (existing) {
+                existing.unitIndexes.push(index);
+                if (!existing.text.includes(text)) existing.text += text;
+            } else {
+                byOrder.set(order, { text, unitIndexes: [index] });
+            }
+        });
+        for (const order of [...byOrder.keys()].sort((a, b) => a - b)) {
+            cnGroups.push(byOrder.get(order));
+        }
+    }
+
+    // 把中文片段回填到它覆盖的第一个词上：hasAnnotations 的覆盖率判断要用。
+    for (const group of cnGroups) {
+        const first = units[group.unitIndexes[0]];
+        if (first) first.cn = group.text;
+    }
+
+    return { units, cnGroups };
 }
 
 /**
