@@ -2,7 +2,7 @@
   "folium": 1,
   "id": "kotonoha",
   "name": "言叶",
-  "version": "0.2.0",
+  "version": "0.3.1",
   "author": "2025Bigeye",
   "description": "三行联动歌词动画：罗马音 / 振り仮名 / 中文，逐词对齐并以动态光束相连。开发中（0.x），1.0.0 才是首个完整版本。",
   "client": "client.mjs",

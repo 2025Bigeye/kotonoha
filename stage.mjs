@@ -50,7 +50,7 @@ const DEFAULT_TUNING = {
     cnRatio: 0.86,       // 中文行字号比例
     capsuleEnabled: true,
     capsuleAlpha: 14,    // 词背景不透明度，百分比
-    capsuleRadius: 999,  // 词背景圆角，px
+    capsuleRadius: 0,    // 词背景圆角，px；0 = 方块，越大越圆
     glow: 16,            // 正在唱的发光半径，px
     linkAlphaFuture: 18, // 未唱连线不透明度，百分比
     linkAlphaPast: 26,   // 已唱连线不透明度，百分比
@@ -152,9 +152,10 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
     }
     refreshTuning();
 
-    // 光束画在文字下面，不挡字。
+    // 光束画在文字下面，不挡字。z-index 显式分层：
+    // canvas = 0（连线），stack = 1（文字 + 词方块）——两者都保证在连线上方。
     const canvas = document.createElement('canvas');
-    canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;';
+    canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;z-index:0;pointer-events:none;';
     root.appendChild(canvas);
     const painter = canvas.getContext('2d');
 
@@ -164,7 +165,7 @@ export function mountKotonoha(folium, container, ctx, initialRows, readRows, ann
     // 561/666/609px，只有中间那个词对得上，两侧全错开，连线自然是斜的。
     const stack = document.createElement('div');
     stack.style.cssText = [
-        'position:relative', 'display:grid',
+        'position:relative', 'z-index:1', 'display:grid',
         // 轨道必须是 max-content（不能用 minmax(0, max-content)）：
         // 后者在空间不够时会把列压窄、把文字裁掉，而且量不出来——
         // 实测 scrollWidth 733px 被压进 666px 的容器里，字就叠在一起了。

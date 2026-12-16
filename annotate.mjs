@@ -6,11 +6,28 @@
 // 请求走 `folium.net.fetch`（宿主在主进程发，不受 CORS 限制），key 来自
 // `folium.secrets`（系统凭据库加密，不落进普通设置值）。
 
+import { usageOf } from './cost.mjs';
+
 const ENDPOINT = 'https://api.deepseek.com/chat/completions';
+// v7：P0 省钱缓存三件套——缓存条目带写入时间戳（真 LRU）、失败行负缓存。
 // v6：语种检测上线。旧缓存里韩文/英文行的 kana 是伪注音（模型音译）、
 // romaji 行对拉丁语系是原文重复，全部作废重取。
-const CACHE_PREFIX = 'kotonoha:ann:v6:';
+const CACHE_PREFIX = 'kotonoha:ann:v7:';
+/** 升级到 v7 时清掉的旧前缀（v1-v6 缓存新代码永远不读，留着只占空间）。 */
+const LEGACY_CACHE_PREFIXES = [1, 2, 3, 4, 5, 6].map((v) => `kotonoha:ann:v${v}:`);
 const CACHE_LIMIT = 100;
+/** 失败行的负缓存有效期：十分钟内不再重试同一行。 */
+const FAILURE_TTL_MS = 10 * 60 * 1000;
+
+/** 负缓存条目：旧格式是纯数字时间戳，新格式带模型名（换模型后立即允许重试）。 */
+const failedAtOf = (entry) => Number(typeof entry === 'object' && entry !== null ? entry.at : entry) || 0;
+const failedModelMatches = (entry, model) => (
+    typeof entry !== 'object' || entry === null || !entry.model || entry.model === model
+);
+/** 这条失败记录对当前模型是否已经失效（过期或换了模型）。 */
+const isFailureStale = (entry, now, model) => (
+    now - failedAtOf(entry) >= FAILURE_TTL_MS || !failedModelMatches(entry, model)
+);
 
 /** 含平假名/片假名/汉字/谚文/拉丁字母——即"真的能读"的字符。 */
 const READABLE = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Hangul}A-Za-z]/u;
@@ -60,11 +77,16 @@ export function detectScript(text) {
  * 没有日文原文或没有中文译文时没法对齐三行；此外**纯标点行**（如「......」
  * 「ーーー」「♪♪」这类间奏占位）也不该送去：模型对它们没有可分词的内容，
  * 只会白白消耗一次请求的 token。这类行由渲染层画成胶囊，不走注解。
+ * 译文与原文实质相同的行（中文歌、已汉化的歌词）也不送：AI 给不出假名/罗马音，
+ * 中文对齐只是把同一串字重切一遍，纯浪费。
  */
-function isAnnotatable(text, translation) {
+export function isAnnotatable(text, translation) {
     if (!text || !text.trim() || !translation || !translation.trim()) return false;
     // 去掉长音符与中点再看有没有可读字符：「ーーー」「・・・」同样不该送。
-    return READABLE.test(text.replace(/[ー・]/gu, ''));
+    if (!READABLE.test(text.replace(/[ー・]/gu, ''))) return false;
+    const normalize = (value) => String(value ?? '').replace(/\s/gu, '').toLowerCase();
+    if (normalize(text) === normalize(translation)) return false;
+    return true;
 }
 
 /**
@@ -92,10 +114,27 @@ export function songCacheKey(song, lines) {
     return `${CACHE_PREFIX}${identity}:${hashText(corpus)}`;
 }
 
+/** 升级迁移：启动时清掉旧版本缓存（v7 上线后它们永远不会被读）。 */
+export function migrateLegacyCache() {
+    try {
+        for (let index = 0; index < window.localStorage.length; index += 1) {
+            const name = window.localStorage.key(index);
+            if (name && LEGACY_CACHE_PREFIXES.some((prefix) => name.startsWith(prefix))) {
+                window.localStorage.removeItem(name);
+                index -= 1;
+            }
+        }
+    } catch {
+        // 读不到 localStorage 就跳过迁移，不影响使用。
+    }
+}
+
 /**
  * 读缓存。localStorage 在渲染进程可用，且不需要任何权限。
+ * 读到的内容即使没有时间戳也接受（兼容中途写入），但淘汰时按有无时间戳区别对待。
  * @param {string} key
- * @returns {{ lines: Record<string, { kana: string, romaji: string, cn: string }[]> } | null}
+ * @returns {{ lines: Record<string, { kana: string, romaji: string, cn: string }[]>,
+ *             at?: number, failed?: Record<string, number> } | null}
  */
 export function readCache(key) {
     try {
@@ -110,9 +149,9 @@ export function readCache(key) {
 }
 
 /**
- * 写缓存，并做一次简单的 LRU 淘汰（按写入顺序保留最近 CACHE_LIMIT 个）。
+ * 写缓存，并做一次真 LRU 淘汰：按 `at` 时间戳保留最近 CACHE_LIMIT 首。
  * @param {string} key
- * @param {{ lines: Record<string, any[]> }} value
+ * @param {{ lines: Record<string, any[]>, at?: number, failed?: Record<string, number> }} value
  */
 export function writeCache(key, value) {
     try {
@@ -125,15 +164,21 @@ export function writeCache(key, value) {
 
 function pruneCache() {
     try {
-        const keys = [];
+        const entries = [];
         for (let index = 0; index < window.localStorage.length; index += 1) {
             const name = window.localStorage.key(index);
-            if (name && name.startsWith(CACHE_PREFIX)) keys.push(name);
+            if (!name || !name.startsWith(CACHE_PREFIX)) continue;
+            let at = 0;
+            try {
+                at = Number(JSON.parse(window.localStorage.getItem(name) ?? '{}')?.at) || 0;
+            } catch { /* 读不出来当最旧处理 */ }
+            entries.push({ name, at });
         }
-        if (keys.length <= CACHE_LIMIT) return;
-        // 没有存时间戳，按 key 的字符序近似淘汰最旧的一批即可。
-        const drop = keys.sort().slice(0, keys.length - CACHE_LIMIT);
-        for (const name of drop) window.localStorage.removeItem(name);
+        if (entries.length <= CACHE_LIMIT) return;
+        // 有时间戳的按时间升序淘汰；无时间戳的永远排在最前（最早淘汰）。
+        entries.sort((a, b) => (a.at || 0) - (b.at || 0));
+        const drop = entries.slice(0, entries.length - CACHE_LIMIT);
+        for (const entry of drop) window.localStorage.removeItem(entry.name);
     } catch {
         // 读不到 localStorage 就当没有缓存。
     }
@@ -205,14 +250,15 @@ export const SYSTEM_PROMPT_FOREIGN = [
  * @returns {Promise<{ ja: { text: string, kana: string, romaji: string }[],
  *                     zh: { text: string, ja: number[] }[] }>}
  */
-async function requestLine(fetchImpl, credentials, payload) {
+async function requestLine(fetchImpl, credentials, payload, onUsage) {
     try {
-        return await requestLineOnce(fetchImpl, credentials, payload, '');
+        return await requestLineOnce(fetchImpl, credentials, payload, '', onUsage);
     } catch (error) {
         // 只有「拼回原句不一致」值得重试：其余（网络、解析）重试大概率同样失败。
         if (!error || error.message !== 'deepseek-ja-mismatch') throw error;
         return requestLineOnce(fetchImpl, credentials, payload,
             '注意：上一次输出的 ja[].text 拼接后与原句不一致，被拒绝。请逐字核对：把所有 ja[].text 按顺序拼接，必须与原句完全一致（含标点与空格）。',
+            onUsage,
         );
     }
 }
@@ -222,8 +268,9 @@ async function requestLine(fetchImpl, credentials, payload) {
  * @param {{ apiKey: string, model: string }} credentials
  * @param {{ text: string, translation: string, kanaHint: string }} payload
  * @param {string} retryHint 重试时的额外提示；首次为空串
+ * @param {(usage: any) => void} onUsage token 用量回调（每次请求都会调用）
  */
-async function requestLineOnce(fetchImpl, credentials, payload, retryHint) {
+async function requestLineOnce(fetchImpl, credentials, payload, retryHint, onUsage) {
     // 语种判定：非日语语种换提示词（只做分词 + 中文对齐，不产生伪注音）。
     // 判不出的语种仍走日语提示词——绝大多数歌词是日文，误伤最小。
     const script = detectScript(payload.text);
@@ -269,6 +316,8 @@ async function requestLineOnce(fetchImpl, credentials, payload, retryHint) {
 
     if (!response.ok) throw new Error(`deepseek-http-${response.status}`);
     const body = response.json();
+    // token 统计：解析成功即回调，失败的行也算花了 token（请求已发出）。
+    if (typeof onUsage === 'function') onUsage(usageOf(body));
     const content = body?.choices?.[0]?.message?.content;
     if (typeof content !== 'string') throw new Error('deepseek-empty-content');
     const parsed = JSON.parse(stripFence(content));
@@ -347,10 +396,17 @@ function stripFence(text) {
  * @returns {Promise<Record<string, { kana: string, romaji: string, cn: string }[]>>}
  */
 export async function annotateSong(context) {
-    const { fetchImpl, credentials, song, lines, rubyOf, onLine } = context;
+    const { fetchImpl, credentials, song, lines, rubyOf, onLine, onUsage } = context;
+    const model = credentials.model || 'deepseek-chat';
     const cacheKey = songCacheKey(song, lines);
     const cached = readCache(cacheKey);
-    if (cached && cached.lines) return cached.lines;
+    /** @type {Record<string, number | {at: number, model: string}>} 失败行 → 负缓存条目 */
+    const failed = { ...(cached?.failed ?? {}) };
+    const now = Date.now();
+    // 全命中才直接返回：有成功行、且没有失效（过期/换模型）需要重试的失败行。
+    // 全失败时 lines 是空对象，必须继续走下面的循环让负缓存有机会过期重试。
+    const pendingRetry = Object.values(failed).some((entry) => isFailureStale(entry, now, model));
+    if (cached && Object.keys(cached.lines ?? {}).length > 0 && !pendingRetry) return cached.lines;
 
     /** @type {Record<string, any[]>} */
     const result = {};
@@ -358,14 +414,26 @@ export async function annotateSong(context) {
         const text = line.fullText ?? '';
         const translation = line.translation ?? '';
         if (!isAnnotatable(text, translation)) continue;
+        const lineKey = line.id ?? text;
+        // 已有成功注解的行直接用缓存，不重复请求（TTL 过期重试只针对失败行）。
+        if (cached?.lines?.[lineKey]) {
+            result[lineKey] = cached.lines[lineKey];
+            continue;
+        }
+        // 负缓存命中：同一模型、十分钟内这行请求过且失败，跳过，不再重烧 token。
+        // 换了模型则视为失效，立即重试——旧模型的失败不能挡新模型。
+        const failure = failed[lineKey];
+        if (failure !== undefined && !isFailureStale(failure, now, model)) continue;
+        if (failure !== undefined && isFailureStale(failure, now, model)) delete failed[lineKey];
         try {
             const words = await requestLine(fetchImpl, credentials, {
                 text,
                 translation,
                 kanaHint: rubyOf(line),
-            });
-            const lineKey = line.id ?? text;
+            }, onUsage);
             result[lineKey] = words;
+            // 这行成功了，清掉它之前的失败标记。
+            delete failed[lineKey];
             // 逐行回调：整首歌要几十次请求，等全部完成再上屏会让用户
             // 长时间看着降级画面。每拿到一行就通知渲染层一次。
             if (typeof onLine === 'function') {
@@ -376,11 +444,18 @@ export async function annotateSong(context) {
                 }
             }
         } catch {
-            // 单行失败：不写进结果，这行走降级。
+            // 单行失败：不写进结果，这行走降级；记进负缓存（带模型名），短期内不再重试。
+            failed[lineKey] = { at: now, model };
         }
     }
 
-    if (Object.keys(result).length > 0) writeCache(cacheKey, { lines: result });
+    // 清掉失效的失败标记（过期或换了模型），避免负缓存无限增长、也不挡新模型。
+    for (const [key, entry] of Object.entries(failed)) {
+        if (isFailureStale(entry, now, model)) delete failed[key];
+    }
+    if (Object.keys(result).length > 0 || Object.keys(failed).length > 0) {
+        writeCache(cacheKey, { lines: result, failed, at: Date.now() });
+    }
     return result;
 }
 
@@ -391,4 +466,23 @@ export async function annotateSong(context) {
 export function readCachedTable(song, lines) {
     const cached = readCache(songCacheKey(song, lines));
     return cached && cached.lines ? cached.lines : null;
+}
+
+/**
+ * 缓存里的注解是否能直接当最终结果用。
+ *
+ * 有失败行（负缓存）时返回 false：调用方必须走 annotateSong，
+ * 它会在 TTL 内跳过失败行、TTL 过期后只重试失败行。若直接拿
+ * `cached.lines`（空对象也是 truthy）短路，负缓存重试在应用主路径
+ * 就永远跑不到。
+ * @param {string} model 当前模型名；换模型后旧失败记录视为失效，需要重试。
+ * @returns {boolean}
+ */
+export function isCacheUsable(song, lines, model = 'deepseek-chat') {
+    const cached = readCache(songCacheKey(song, lines));
+    if (!cached || !cached.lines) return false;
+    if (Object.keys(cached.lines).length === 0) return false;
+    const failed = cached.failed ?? {};
+    const now = Date.now();
+    return !Object.values(failed).some((entry) => isFailureStale(entry, now, model));
 }
