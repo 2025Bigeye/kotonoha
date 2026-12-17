@@ -7,8 +7,9 @@
 // 并把整句中文切成与词数相等的片段。结果按歌曲缓存到 localStorage。
 // 不用 lyrics.transform、不改宿主歌词，避免歌词重挂载。
 
-import { annotateSong, isAnnotatable, isCacheUsable, migrateLegacyCache, readCachedTable } from './annotate.mjs';
+import { annotateSong, isAnnotatable, isCacheUsable, migrateLegacyCache, normalizeGranularity, readCachedTable, songCacheKey } from './annotate.mjs';
 import { addUsage, emptyUsage, formatUsage, readTotal, writeTotal } from './cost.mjs';
+import { DEFAULT_PROVIDER, PROVIDERS, baseUrlFor, endpointUrl, normalizeProvider, providerIdentity } from './providers.mjs';
 import { rubyTokensOf } from './align.mjs';
 import { mountKotonoha } from './stage.mjs';
 
@@ -23,6 +24,11 @@ const SETTING_PREFETCH = 'prefetchNext';
 /** 费用单价设置键名（每百万 token）。 */
 const SETTING_PRICE_IN = 'priceIn';
 const SETTING_PRICE_OUT = 'priceOut';
+/** 分词粒度档位设置键名。 */
+const SETTING_GRANULARITY = 'granularity';
+/** AI 服务商与自定义端点设置键名。 */
+const SETTING_PROVIDER = 'provider';
+const SETTING_ENDPOINT = 'endpoint';
 
 /**
  * 宿主是否支持 secret 字段。
@@ -50,8 +56,13 @@ export default function activate(folium) {
     let annotationTable = {};
     /** 正在请求的歌曲键，避免重复发。 */
     let annotating = '';
+    /** 切档/换设置发生在注解进行中时记下歌键，等在途完成后重新取（否则新档位静默不生效）。 */
+    let pendingReannotate = '';
     /** 上一首已处理的歌（换歌时清空表）。 */
     let lastSongKey = '';
+    /** 当前歌与歌词行：mount 与 songChanged 时更新，供命令读取（命令 ctx 只有参数，拿不到歌）。 */
+    let currentSong = null;
+    let currentLines = [];
     /** 缓存里已有注解的歌，用来给设置区显示状态。 */
     let cacheState = 'unknown';
     /** 本首歌的 AI token 用量（换歌清零）；累计用量持久化在 localStorage。 */
@@ -94,6 +105,19 @@ export default function activate(folium) {
     /** 模型名：mount 里读到后记下来，事件回调里沿用。 */
     let modelPreference = 'deepseek-chat';
     const modelName = () => modelPreference;
+    /** 分词粒度档位：同样在 mount 里读到，事件回调里沿用；切档要进缓存键。 */
+    let granularityPreference = 'medium';
+    const granularity = () => granularityPreference;
+    /** 服务商与自定义端点：mount 里读到，事件回调里沿用。 */
+    let providerPreference = DEFAULT_PROVIDER;
+    let endpointPreference = '';
+    /** 当前实际端点（完整 chat/completions URL）；空表示用模组默认 DeepSeek。 */
+    const endpointUrlNow = () => {
+        const base = baseUrlFor(providerPreference, endpointPreference);
+        return base ? endpointUrl(base) : null;
+    };
+    /** 当前服务商+模型身份，用于负缓存失效判定。 */
+    const serviceIdentity = () => providerIdentity(providerPreference, endpointPreference) + '|' + modelName();
 
     // 普通设置挂在 visualizer 上，宿主持久化并随视觉配置导入导出。
     // 每一项都在 stage.mjs 里真正被读取，不留"存下来但没人用"的死设置。
@@ -330,10 +354,35 @@ export default function activate(folium) {
             group: GROUP_CAMERA,
         },
         {
+            key: SETTING_PROVIDER,
+            type: 'select',
+            label: { 'zh-CN': 'AI 服务商', en: 'AI provider' },
+            description: {
+                'zh-CN': '选择 OpenAI 兼容的服务商。密钥填在下方「言叶·服务」设置区；换服务商后旧注解缓存会重新生成。',
+                en: 'Choose an OpenAI-compatible provider. Key goes in the Kotonoha service section; switching re-generates annotations.',
+            },
+            options: Object.entries(PROVIDERS).map(([value, info]) => ({
+                value,
+                label: { 'zh-CN': info.label, en: info.label },
+            })),
+            defaultValue: DEFAULT_PROVIDER,
+        },
+        {
+            key: SETTING_ENDPOINT,
+            type: 'text',
+            label: { 'zh-CN': '自定义接口地址', en: 'Custom API base URL' },
+            description: {
+                'zh-CN': '仅当服务商选「自定义」时生效：填 OpenAI 兼容的 base URL，如 https://api.siliconflow.cn/v1。',
+                en: 'Only used when provider is Custom: an OpenAI-compatible base URL.',
+            },
+            placeholder: 'https://api.example.com/v1',
+            defaultValue: '',
+        },
+        {
             key: SETTING_MODEL,
             type: 'text',
             label: { 'zh-CN': '模型', en: 'Model' },
-            description: { 'zh-CN': 'DeepSeek 模型名。', en: 'DeepSeek model name.' },
+            description: { 'zh-CN': '所选服务商的模型名。', en: 'Model name for the chosen provider.' },
             placeholder: 'deepseek-chat',
             defaultValue: 'deepseek-chat',
         },
@@ -359,6 +408,21 @@ export default function activate(folium) {
             min: 0,
             max: 400,
             step: 0.01,
+        },
+        {
+            key: SETTING_GRANULARITY,
+            type: 'select',
+            label: { 'zh-CN': '分词粒度', en: 'Word granularity' },
+            description: {
+                'zh-CN': 'AI 把歌词切成多少个词：细＝逐字/音拍，高亮最贴唱但连线最碎；中＝按词/文节（默认）；粗＝短语意群，画面最干净。切换后这首歌会重新生成注解。',
+                en: 'How finely AI splits lyrics into words: fine = per character (tightest highlight, busiest links); medium = per word (default); coarse = phrases (cleanest). Switching regenerates annotations.',
+            },
+            options: [
+                { value: 'fine', label: { 'zh-CN': '细（逐字/音拍）', en: 'Fine (per character)' } },
+                { value: 'medium', label: { 'zh-CN': '中（按词/文节）', en: 'Medium (per word)' } },
+                { value: 'coarse', label: { 'zh-CN': '粗（短语意群）', en: 'Coarse (phrases)' } },
+            ],
+            defaultValue: 'medium',
         },
     ];
 
@@ -649,10 +713,15 @@ export default function activate(folium) {
             currentUsage = emptyUsage();
         }
         if (!songKey || !Array.isArray(hostLines) || hostLines.length === 0) return;
-        if (annotating === songKey) return;
+        if (annotating === songKey) {
+            // 注解正在进行：记下待重取。切档/换 key 时新设置要等在途这批结束后生效，
+            // 否则这次调用被守卫吞掉、而兜底轮询已经停了，新档位永远不会取。
+            pendingReannotate = songKey;
+            return;
+        }
         // 失败过的歌不再自动重试：否则每次 lyrics.loaded 都重发整首（无 key/断网时
         // 会把请求打满）。用户改设置（换 key/模型）时下面的 fingerprint 会变，自然重试。
-        const fingerprint = `${songKey}|${modelName()}`;
+        const fingerprint = `${songKey}|${serviceIdentity()}`;
         if (isSongFailed(songKey, fingerprint)) {
             cacheState = 'unavailable';
             return;
@@ -660,8 +729,8 @@ export default function activate(folium) {
 
         // 缓存可用才短路：带失败行的缓存必须走 annotateSong，
         // 它会在 TTL 内跳过失败行、过期后只重试失败行。
-        const cached = readCachedTable(song, hostLines);
-        if (isCacheUsable(song, hostLines, modelName())) {
+        const cached = readCachedTable(song, hostLines, granularity());
+        if (isCacheUsable(song, hostLines, serviceIdentity(), granularity())) {
             annotationTable = cached ?? {};
             cacheState = 'cached';
             refreshStatus();
@@ -691,8 +760,10 @@ export default function activate(folium) {
             }
             const credentials = {
                 apiKey,
-                // 模型名在 visualizer 设置上；ensureAnnotations 拿不到 ctx 时用默认值。
+                // 端点/身份在 visualizer 设置上；ensureAnnotations 拿不到 ctx 时用闭包偏好。
                 model: modelName(),
+                endpoint: endpointUrlNow(),
+                identity: serviceIdentity(),
             };
         const table = await annotateSong({
             fetchImpl: (url, init) => folium.net.fetch(url, init),
@@ -700,6 +771,7 @@ export default function activate(folium) {
             song,
             lines: hostLines,
             rubyOf: (line) => rubyTokensOf(line).map((token) => token.ruby).join(''),
+            granularity: granularity(),
             // 累计始终记；本首只记「这笔请求仍属于当前歌」的——切歌后旧歌的
             // 在途请求不能把 token 串进新歌的本首计数（与 onLine 同口径）。
             onUsage: (usage) => recordUsage(usage, songKey === lastSongKey),
@@ -745,6 +817,11 @@ export default function activate(folium) {
         } finally {
             if (annotating === songKey) annotating = '';
             refreshStatus();
+            // 在途期间发生过切档/换设置：用新档位重新取一次（此时守卫已放行）。
+            if (pendingReannotate === songKey) {
+                pendingReannotate = '';
+                ensureAnnotations(song, hostLines).catch(() => {});
+            }
         }
     };
 
@@ -815,7 +892,7 @@ export default function activate(folium) {
             if (!nextKey || nextKey === lastSongKey || prefetchingKey === nextKey) return;
             // 失败过的歌不再预热（审查 M2）：否则队列里有一首注定失败的歌时，
             // 每次换歌都会对它重跑整首注解，白烧 API 配额。
-            if (isSongFailed(nextKey, `${nextKey}|${modelName()}`)) return;
+            if (isSongFailed(nextKey, `${nextKey}|${serviceIdentity()}`)) return;
             // 记下这是自己设置的护栏：finally 只清自己的（审查 m2——换歌后
             // 新预热已设了新 key，旧 run 的 finally 不能把它抹掉）。
             const mine = nextKey;
@@ -831,7 +908,7 @@ export default function activate(folium) {
             if (annotatable.length === 0) return;
 
             // 缓存可用才短路；带失败行的缓存要走 annotateSong 做 TTL 重试。
-            if (isCacheUsable(nextSong, lines, modelName())) return;
+            if (isCacheUsable(nextSong, lines, serviceIdentity(), granularity())) return;
 
             // 走既有 annotateSong：自带缓存写入。onLine 里不刷新 UI（那是
             // 下一首的事，当前歌的画面不该动），只让缓存逐行落盘。
@@ -839,16 +916,17 @@ export default function activate(folium) {
             if (!apiKey) return;
             await annotateSong({
                 fetchImpl: (url, init) => folium.net.fetch(url, init),
-                credentials: { apiKey, model: modelName() },
+                credentials: { apiKey, model: modelName(), endpoint: endpointUrlNow(), identity: serviceIdentity() },
                 song: nextSong,
                 lines,
                 rubyOf: (line) => rubyTokensOf(line).map((token2) => token2.ruby).join(''),
+                granularity: granularity(),
                 // 预热是下一首，只计累计，不算当前歌的本首用量。
                 onUsage: (usage) => recordUsage(usage, false),
             });
             // 预热后缓存仍不可用 = 注解全部失败：记进 failedSongs（带 TTL，10 分钟后允许重试）。
-            if (token === prefetchToken && !isCacheUsable(nextSong, lines, modelName())) {
-                markSongFailed(nextKey, `${nextKey}|${modelName()}`);
+            if (token === prefetchToken && !isCacheUsable(nextSong, lines, serviceIdentity(), granularity())) {
+                markSongFailed(nextKey, `${nextKey}|${serviceIdentity()}`);
             }
         } catch {
             // 预热是纯增强：任何失败（无权限、离线、限额）都静默放弃。
@@ -876,10 +954,13 @@ export default function activate(folium) {
 
     // 换歌 / 歌词载入时准备注解。这些事件只读，改了不影响宿主。
     folium.events.on('lyrics.loaded', (event) => {
+        if (event?.song) { currentSong = event.song; currentLines = Array.isArray(event.lines) ? event.lines : []; }
         ensureAnnotations(event?.song, event?.lines).catch(() => {});
     });
     folium.events.on('playback.songChanged', (event) => {
         const song = event?.song ?? null;
+        currentSong = song;
+        currentLines = [];
         // 新歌：先清表，等 lyrics.loaded 补注解。
         lastSongKey = song?.id || song?.title || '';
         annotationTable = {};
@@ -916,18 +997,55 @@ export default function activate(folium) {
             const values = ctx.getSettings();
             const wanted = String(values[SETTING_MODEL] ?? '').trim();
             if (wanted) modelPreference = wanted;
+            // 分词粒度：切档要用不同的缓存键，mount 里读到后事件回调沿用。
+            granularityPreference = normalizeGranularity(values[SETTING_GRANULARITY]);
+            // 服务商与端点：换服务要让负缓存失效，mount 里读到后事件回调沿用。
+            providerPreference = normalizeProvider(values[SETTING_PROVIDER]);
+            endpointPreference = String(values[SETTING_ENDPOINT] ?? '').trim();
             const readRows = () => Number(ctx.getSettings()[SETTING_ROWS]) === 4 ? 4 : 3;
             // 预热开关挂在 visualizer 设置上，ensureAnnotations（事件回调，拿不到
             // ctx）也要读它：把读取器绑过来，实时反映设置变化。
             bindSettingsReader(() => ctx.getSettings());
             refreshCost();
-            // 单价改了要立刻刷新费用行：ctx.onChange 在设置值变化时触发，
-            // 订阅随本次 mount 释放，避免监听器泄漏。
-            const stopCostWatch = ctx.onChange(() => refreshCost());
+            // 设置变化：刷新费用行；分词粒度变了就重新注解当前歌（缓存键含档位，
+            // 新档位不会命中旧缓存）。订阅随本次 mount 释放，避免监听器泄漏。
+            const stopCostWatch = ctx.onChange(() => {
+                const settings = ctx.getSettings();
+                const nextGrade = normalizeGranularity(settings[SETTING_GRANULARITY]);
+                const gradeChanged = nextGrade !== granularityPreference;
+                granularityPreference = nextGrade;
+                // 换服务/端点：更新偏好，后续请求走新端点；缓存身份变化让负缓存失效。
+                const nextProvider = normalizeProvider(settings[SETTING_PROVIDER]);
+                const nextEndpoint = String(settings[SETTING_ENDPOINT] ?? '').trim();
+                const serviceChanged = nextProvider !== providerPreference || nextEndpoint !== endpointPreference;
+                providerPreference = nextProvider;
+                endpointPreference = nextEndpoint;
+                refreshCost();
+                if ((gradeChanged || serviceChanged) && ctx.song && ctx.lines?.length) {
+                    // 换粒度要清旧粒度残留；换服务要用新服务重新生成注解（缓存键不含服务，
+                    // 不清理的话会一直复用旧服务的成功缓存，与设置文案「换服务后重新生成」不符）。
+                    annotationTable = {};
+                    failedSongs.delete(String(ctx.song.id || ctx.song.title || ''));
+                    if (serviceChanged) {
+                        // 缓存键不含服务商，换服务必须删掉旧缓存，否则 ensureAnnotations 会
+                        // 直接命中旧服务的注解，永远不会用新服务生成。
+                        try {
+                            window.localStorage.removeItem(
+                                songCacheKey(ctx.song, ctx.lines, granularityPreference),
+                            );
+                        } catch { /* 删不掉就靠下一次手动重取 */ }
+                    }
+                    ensureAnnotations(ctx.song, ctx.lines).catch(() => {});
+                }
+            });
             ctx.onDispose(stopCostWatch);
 
             // 这一首歌：有宿主歌词就补一次注解（mount 早于 lyrics.loaded 也没关系）。
-            if (ctx.song && ctx.lines?.length) ensureAnnotations(ctx.song, ctx.lines).catch(() => {});
+            if (ctx.song && ctx.lines?.length) {
+                currentSong = ctx.song;
+                currentLines = ctx.lines;
+                ensureAnnotations(ctx.song, ctx.lines).catch(() => {});
+            }
 
             // 兜底轮询：播放页挂载时 ctx.lines 往往还是空的，之后本应靠
             // `lyrics.loaded` 事件触发；但实测重启后恢复播放时该事件不一定再发，
@@ -940,7 +1058,12 @@ export default function activate(folium) {
                     clearInterval(retry);
                     return;
                 }
-                if (ctx.song && ctx.lines?.length) ensureAnnotations(ctx.song, ctx.lines).catch(() => {});
+                if (ctx.song && ctx.lines?.length) {
+                    // 兜底轮询拿到歌词时同样更新命令用的当前歌/行（lyrics.loaded 可能不再发）。
+                    currentSong = ctx.song;
+                    currentLines = ctx.lines;
+                    ensureAnnotations(ctx.song, ctx.lines).catch(() => {});
+                }
             }, 3000);
             ctx.onDispose(() => clearInterval(retry));
 
@@ -961,7 +1084,74 @@ export default function activate(folium) {
         hostLayers: { subtitles: false },
     });
 
+    // 命令：演出中常用的三个动作，都可绑全局快捷键（无参数）。
+    // 切换行数/粒度/词背景需要写 visualizer 设置，Folium 契约没给模组写句柄，
+    // 那类改动仍走歌词样式设置面板——这里只做纯内部状态能可靠完成的。
+    const commandHandles = [];
+    // export 窗口没有 ui 服务：toast 会抛 *-unavailable-in-export-context。
+    // 命令的返回值会作为结果呈现，所以这里只跳过弹窗，不影响命令行为。
+    const safeToast = (message, options) => {
+        if (folium.env?.context === 'export') return;
+        folium.ui.toast(message, options);
+    };
+    commandHandles.push(folium.registries.commands.register({
+        id: 'reannotate',
+        label: { 'zh-CN': '言叶：重新注解当前歌', en: 'Kotonoha: Re-annotate current song' },
+        description: {
+            'zh-CN': '清掉当前歌的注解缓存并重取，用于注解失败或想刷新时。',
+            en: 'Clear this song\'s annotation cache and fetch again.',
+        },
+        keywords: ['kotonoha', '言叶', '注解', '缓存', 'refresh'],
+        globalShortcut: true,
+        run: () => {
+            if (!currentSong || currentLines.length === 0) return '当前没有可注解的歌';
+            const key = String(currentSong.id || currentSong.title || '');
+            failedSongs.delete(key);
+            pendingReannotate = '';
+            try {
+                window.localStorage.removeItem(songCacheKey(currentSong, currentLines, granularity()));
+            } catch { /* 缓存删不掉也要重取 */ }
+            annotationTable = {};
+            ensureAnnotations(currentSong, currentLines).catch(() => {});
+            safeToast('言叶：正在重新注解当前歌', { type: 'info' });
+            return '已重新注解';
+        },
+    }));
+    commandHandles.push(folium.registries.commands.register({
+        id: 'status',
+        label: { 'zh-CN': '言叶：显示诊断与费用', en: 'Kotonoha: Show diagnostics & cost' },
+        description: { 'zh-CN': '弹出当前歌的演出评级、注解覆盖、token 与费用。', en: 'Toast the show grade, annotation coverage, tokens and cost.' },
+        keywords: ['kotonoha', '言叶', '诊断', '费用', 'status', 'cost'],
+        globalShortcut: true,
+        run: () => {
+            const grade = String(settingsHandle?.settings.get()?.diagGrade ?? '（无）');
+            const coverage = String(settingsHandle?.settings.get()?.diagCoverage ?? '（无）');
+            const cost = String(settingsHandle?.settings.get()?.diagCost ?? '（无）');
+            const message = `言叶：${grade} · ${coverage} · ${cost}`;
+            safeToast(message, { type: 'info', durationMs: 6000 });
+            return message;
+        },
+    }));
+    commandHandles.push(folium.registries.commands.register({
+        id: 'clear-cache',
+        label: { 'zh-CN': '言叶：清除当前歌缓存', en: 'Kotonoha: Clear current song cache' },
+        description: { 'zh-CN': '只删当前歌在本粒度下的注解缓存，下次播放重新请求。', en: 'Delete this song\'s annotation cache at the current granularity.' },
+        keywords: ['kotonoha', '言叶', '清除', '缓存', 'clear'],
+        globalShortcut: true,
+        run: () => {
+            if (!currentSong || currentLines.length === 0) return '当前没有歌';
+            try {
+                window.localStorage.removeItem(songCacheKey(currentSong, currentLines, granularity()));
+                safeToast('言叶：已清除当前歌缓存', { type: 'success' });
+                return '已清除当前歌缓存';
+            } catch (error) {
+                return `清除失败：${String(error?.message ?? error)}`;
+            }
+        },
+    }));
+
     return () => {
         annotationTable = {};
+        commandHandles.forEach((handle) => handle.unregister());
     };
 }

@@ -8,25 +8,32 @@
 
 import { usageOf } from './cost.mjs';
 
-const ENDPOINT = 'https://api.deepseek.com/chat/completions';
+
 // v7：P0 省钱缓存三件套——缓存条目带写入时间戳（真 LRU）、失败行负缓存。
 // v6：语种检测上线。旧缓存里韩文/英文行的 kana 是伪注音（模型音译）、
 // romaji 行对拉丁语系是原文重复，全部作废重取。
-const CACHE_PREFIX = 'kotonoha:ann:v7:';
+const CACHE_PREFIX = 'kotonoha:ann:v8:';
 /** 升级到 v7 时清掉的旧前缀（v1-v6 缓存新代码永远不读，留着只占空间）。 */
-const LEGACY_CACHE_PREFIXES = [1, 2, 3, 4, 5, 6].map((v) => `kotonoha:ann:v${v}:`);
+const LEGACY_CACHE_PREFIXES = [1, 2, 3, 4, 5, 6, 7].map((v) => `kotonoha:ann:v${v}:`);
+
+/**
+ * 分词粒度档位。用户可在设置里选；切档要进缓存键，否则会命中旧粒度的缓存。
+ * medium = 现状（按词/文节），fine = 逐字/音拍，coarse = 短语/意群。
+ */
+export const GRANULARITIES = ['fine', 'medium', 'coarse'];
+export const normalizeGranularity = (value) => (GRANULARITIES.includes(value) ? value : 'medium');
 const CACHE_LIMIT = 100;
 /** 失败行的负缓存有效期：十分钟内不再重试同一行。 */
 const FAILURE_TTL_MS = 10 * 60 * 1000;
 
-/** 负缓存条目：旧格式是纯数字时间戳，新格式带模型名（换模型后立即允许重试）。 */
+/** 负缓存条目：旧格式是纯数字时间戳，新格式带 id（服务商+模型），换服务商/模型立即重试。 */
 const failedAtOf = (entry) => Number(typeof entry === 'object' && entry !== null ? entry.at : entry) || 0;
-const failedModelMatches = (entry, model) => (
-    typeof entry !== 'object' || entry === null || !entry.model || entry.model === model
+const failedIdentityMatches = (entry, identity) => (
+    typeof entry === 'object' && entry !== null && Boolean(entry.id) && entry.id === identity
 );
-/** 这条失败记录对当前模型是否已经失效（过期或换了模型）。 */
-const isFailureStale = (entry, now, model) => (
-    now - failedAtOf(entry) >= FAILURE_TTL_MS || !failedModelMatches(entry, model)
+/** 这条失败记录对当前服务商+模型是否已经失效（过期或换了服务）。 */
+const isFailureStale = (entry, now, identity) => (
+    now - failedAtOf(entry) >= FAILURE_TTL_MS || !failedIdentityMatches(entry, identity)
 );
 
 /** 含平假名/片假名/汉字/谚文/拉丁字母——即"真的能读"的字符。 */
@@ -107,11 +114,12 @@ export function hashText(text) {
  * `id` 只在音源内唯一，必须带上 `source`，否则两个音源的同 id 歌会互相污染。
  * @param {{ id?: string, source?: string, title?: string, artist?: string } | null} song
  * @param {readonly any[]} lines
+ * @param {string} granularity 分词粒度档位；切档必须是不同的键，不能共用旧缓存。
  */
-export function songCacheKey(song, lines) {
+export function songCacheKey(song, lines, granularity = 'medium') {
     const identity = `${song?.source ?? ''}|${song?.id ?? `${song?.title ?? ''}#${song?.artist ?? ''}`}`;
     const corpus = lines.map((line) => `${line.fullText ?? ''}\u0001${line.translation ?? ''}`).join('\u0002');
-    return `${CACHE_PREFIX}${identity}:${hashText(corpus)}`;
+    return `${CACHE_PREFIX}${normalizeGranularity(granularity)}|${identity}:${hashText(corpus)}`;
 }
 
 /** 升级迁移：启动时清掉旧版本缓存（v7 上线后它们永远不会被读）。 */
@@ -134,7 +142,7 @@ export function migrateLegacyCache() {
  * 读到的内容即使没有时间戳也接受（兼容中途写入），但淘汰时按有无时间戳区别对待。
  * @param {string} key
  * @returns {{ lines: Record<string, { kana: string, romaji: string, cn: string }[]>,
- *             at?: number, failed?: Record<string, number> } | null}
+ *             at?: number, failed?: Record<string, { at: number, id?: string } | number> } | null}
  */
 export function readCache(key) {
     try {
@@ -151,7 +159,7 @@ export function readCache(key) {
 /**
  * 写缓存，并做一次真 LRU 淘汰：按 `at` 时间戳保留最近 CACHE_LIMIT 首。
  * @param {string} key
- * @param {{ lines: Record<string, any[]>, at?: number, failed?: Record<string, number> }} value
+ * @param {{ lines: Record<string, any[]>, at?: number, failed?: Record<string, any> }} value
  */
 export function writeCache(key, value) {
     try {
@@ -184,18 +192,38 @@ function pruneCache() {
     }
 }
 
+/**
+ * 日文提示词里「怎么切词」的一段，按粒度档位生成。
+ * 三档只改这一段的切分要求，其余规则（假名/罗马音/中文对齐）完全一致——
+ * align.mjs 的 modelTexts 来自模型词表，粒度变了渲染层不用动。
+ */
+const GRANULARITY_RULES = {
+    fine: [
+        '1. ja 是这句日文的**细粒度切分**：尽量切到最小可读单位（每个假名、每个汉字、每个音拍各成一项），',
+        '   助词和语尾也单独成项。把所有 ja[].text 按顺序拼接，必须与原句完全一致（含标点与空格）。',
+        '   例：「飲み込んでいた」→ 飲 / み / 込 / ん / で / い / た。',
+    ],
+    medium: [
+        '1. ja 是这句日文的**按词切分**，每个元素是一个有意义的词（名词、动词、助词等），',
+        '   不要切成单个假名或单个汉字。把所有 ja[].text 按顺序拼接，必须与原句完全一致（含标点与空格）。',
+        '   例：「鯨が鳴くような耳鳴りが」→ 鯨が / 鳴くような / 耳鳴りが。',
+        '   例：「飲み込んでいた」→ 飲み込んで / いた（不要拆成 飲/み/込/ん/で/い/た）。',
+    ],
+    coarse: [
+        '1. ja 是这句日文的**粗粒度切分**：把连续的词合并成短语或意群，每个元素读起来是一小段完整意思，',
+        '   不要把每个助词、语尾都切开。把所有 ja[].text 按顺序拼接，必须与原句完全一致（含标点与空格）。',
+        '   例：「鯨が鳴くような耳鳴りが」→ 鯨が鳴くような / 耳鳴りが。',
+        '   例：「飲み込んでいた」→ 飲み込んでいた（整段可作为一个短语）。',
+    ],
+};
+
 /** 组装系统提示：严格 JSON、日文词由模型自己切、中文由模型自己排序。 */
-export const SYSTEM_PROMPT = [
+export const buildSystemPrompt = (granularity = 'medium') => [
     '你是日语歌词解析器，只输出 JSON，不输出任何解释或代码块标记。',
     '输入一行日文歌词与整句中文译文。输出为：',
     '{"ja":[{"text":"日文原词","kana":"该词的平假名读音","romaji":"该词的罗马音"}],"zh":[{"text":"一个中文词组","ja":[该词组对应的日文词下标]}]}',
     '规则：',
-    // 日文分词交给模型：宿主的切分粒度不稳定，实测同一份代码有的音源给文节、
-    // 有的把「飲み込んでいた」切成 7 个单字，粒度不能依赖宿主。
-    '1. ja 是这句日文的**按词切分**，每个元素是一个有意义的词（名词、动词、助词等），',
-    '   不要切成单个假名或单个汉字。把所有 ja[].text 按顺序拼接，必须与原句完全一致（含标点与空格）。',
-    '   例：「鯨が鳴くような耳鳴りが」→ 鯨が / 鳴くような / 耳鳴りが。',
-    '   例：「飲み込んでいた」→ 飲み込んで / いた（不要拆成 飲/み/込/ん/で/い/た）。',
+    ...GRANULARITY_RULES[normalizeGranularity(granularity)],
     // kana 必须是**全平假名**。真实环境踩到过：模型把「何かも」原样返回，
     // 「考えなくても」也保留汉字，导致假名行与原文行一字不差、整行失去意义。
     '2. kana 必须是这个词的**完整平假名读音**，不允许保留汉字、不允许夹杂汉字。',
@@ -209,8 +237,8 @@ export const SYSTEM_PROMPT = [
     // 实测：让模型给 order 时它把「耳鸣声」标成 1、「鲸」标成 2，整句中文顺序反了。
     '4. zh 是译文的中文分词，**数组顺序就是中文语序**，直接按读起来的中文顺序排列。',
     '   每个词组用 ja 写出它对应哪几个日文词的下标（从 0 开始，可多个）。',
-    '   例：ja = [鯨が,鳴くような,耳鳴りが]、译文「鲸鸣般的耳鸣」→',
-    '   zh = [{"text":"鲸鸣般的","ja":[0,1]},{"text":"耳鸣声","ja":[2]}]。',
+    '   下标按上面 ja 的实际切分结果来填：细档一个词一个下标，粗档一个短语一个下标，',
+    '   一个中文词组可以对应多个相邻日文下标。',
     '5. 每个日文下标最多出现在一个 zh 词组里。助词、语尾等没有独立中文意思的词可以不被引用。',
     '6. 把所有 zh 的 text 按数组顺序拼接，应大致等于原译文，不要漏字。',
 ].join('\n');
@@ -221,15 +249,31 @@ export const SYSTEM_PROMPT = [
  * 这两个语种只做**分词 + 中文对齐**：kana 原样返回，romaji 留空。
  * 渲染层（stage.mjs）对这两个语种只画两行（原文 + 中文），kana/romaji 行不显示。
  */
-export const SYSTEM_PROMPT_FOREIGN = [
+const FOREIGN_GRANULARITY_RULES = {
+    fine: [
+        '1. ja 是这句歌词的**细粒度切分**：英文尽量按单词切，韩文按音节/小词切。',
+        '   把所有 ja[].text 按顺序拼接，必须与原句完全一致（含标点与空格）。',
+        '   例（英文）：「I will find you」→ I / will / find / you。',
+    ],
+    medium: [
+        '1. ja 是这句歌词的**按词切分**，每个元素是一个有意义的词或短语。',
+        '   把所有 ja[].text 按顺序拼接，必须与原句完全一致（含标点与空格）。',
+        '   例（英文）：「I will find you in due time」→ I / will / find / you / in / due / time。',
+        '   例（韩文）：「귓방망이를 돌리지 마」→ 귓방망이를 / 돌리지 / 마。',
+    ],
+    coarse: [
+        '1. ja 是这句歌词的**粗粒度切分**：把连续的词合并成短语或意群。',
+        '   把所有 ja[].text 按顺序拼接，必须与原句完全一致（含标点与空格）。',
+        '   例（英文）：「I will find you in due time」→ I will find you / in due time。',
+    ],
+};
+
+export const buildForeignSystemPrompt = (granularity = 'medium') => [
     '你是歌词解析器，只输出 JSON，不输出任何解释或代码块标记。',
     '输入一行歌词（韩文或拉丁字母等非日语语种）与整句中文译文。输出为：',
     '{"ja":[{"text":"原词","kana":"与 text 完全相同","romaji":""}],"zh":[{"text":"一个中文词组","ja":[该词组对应的词下标]}]}',
     '规则：',
-    '1. ja 是这句歌词的**按词切分**，每个元素是一个有意义的词或短语。',
-    '   把所有 ja[].text 按顺序拼接，必须与原句完全一致（含标点与空格）。',
-    '   例（英文）：「I will find you in due time」→ I / will / find / you / in / due / time。',
-    '   例（韩文）：「귓방망이를 돌리지 마」→ 귓방망이를 / 돌리지 / 마。',
+    ...FOREIGN_GRANULARITY_RULES[normalizeGranularity(granularity)],
     '2. kana **必须与 text 完全相同**（这个语种没有读音标注，不要音译、不要转写、',
     '   不要翻译成任何其他文字）。',
     '3. romaji 一律为空字符串。',
@@ -250,15 +294,15 @@ export const SYSTEM_PROMPT_FOREIGN = [
  * @returns {Promise<{ ja: { text: string, kana: string, romaji: string }[],
  *                     zh: { text: string, ja: number[] }[] }>}
  */
-async function requestLine(fetchImpl, credentials, payload, onUsage) {
+async function requestLine(fetchImpl, credentials, payload, onUsage, granularity) {
     try {
-        return await requestLineOnce(fetchImpl, credentials, payload, '', onUsage);
+        return await requestLineOnce(fetchImpl, credentials, payload, '', onUsage, granularity);
     } catch (error) {
         // 只有「拼回原句不一致」值得重试：其余（网络、解析）重试大概率同样失败。
         if (!error || error.message !== 'deepseek-ja-mismatch') throw error;
         return requestLineOnce(fetchImpl, credentials, payload,
             '注意：上一次输出的 ja[].text 拼接后与原句不一致，被拒绝。请逐字核对：把所有 ja[].text 按顺序拼接，必须与原句完全一致（含标点与空格）。',
-            onUsage,
+            onUsage, granularity,
         );
     }
 }
@@ -269,12 +313,15 @@ async function requestLine(fetchImpl, credentials, payload, onUsage) {
  * @param {{ text: string, translation: string, kanaHint: string }} payload
  * @param {string} retryHint 重试时的额外提示；首次为空串
  * @param {(usage: any) => void} onUsage token 用量回调（每次请求都会调用）
+ * @param {string} granularity 分词粒度档位
  */
-async function requestLineOnce(fetchImpl, credentials, payload, retryHint, onUsage) {
+async function requestLineOnce(fetchImpl, credentials, payload, retryHint, onUsage, granularity) {
     // 语种判定：非日语语种换提示词（只做分词 + 中文对齐，不产生伪注音）。
     // 判不出的语种仍走日语提示词——绝大多数歌词是日文，误伤最小。
     const script = detectScript(payload.text);
-    const systemPrompt = script === 'ko' || script === 'latin' ? SYSTEM_PROMPT_FOREIGN : SYSTEM_PROMPT;
+    const systemPrompt = script === 'ko' || script === 'latin'
+        ? buildForeignSystemPrompt(granularity)
+        : buildSystemPrompt(granularity);
     // 韩文/拉丁歌词的 kana 就是原文本身，宿主的日文注音提示只会误导模型。
     const useKanaHint = script === 'ja' || script === 'han' || script === 'unknown';
     // 不把宿主的切分结果塞给模型：它的粒度不可靠（实测同一份代码有的音源给
@@ -288,7 +335,10 @@ async function requestLineOnce(fetchImpl, credentials, payload, retryHint, onUsa
         .filter(Boolean)
         .join('\n');
 
-    const response = await fetchImpl(ENDPOINT, {
+    // 端点必须由调用方明确给出：自定义服务商留空时绝不能静默回落到内置 DeepSeek，
+    // 否则用户为该服务商准备的 API key 会被发往 DeepSeek。
+    if (!credentials.endpoint) throw new Error('kotonoha-no-endpoint');
+    const response = await fetchImpl(credentials.endpoint, {
         method: 'POST',
         headers: {
             Authorization: `Bearer ${credentials.apiKey}`,
@@ -396,16 +446,22 @@ function stripFence(text) {
  * @returns {Promise<Record<string, { kana: string, romaji: string, cn: string }[]>>}
  */
 export async function annotateSong(context) {
-    const { fetchImpl, credentials, song, lines, rubyOf, onLine, onUsage } = context;
+    const { fetchImpl, credentials, song, lines, rubyOf, onLine, onUsage, granularity = 'medium' } = context;
     const model = credentials.model || 'deepseek-chat';
-    const cacheKey = songCacheKey(song, lines);
+    // 身份含服务商+模型：换服务商或换模型都让旧失败记录失效，立即重试。
+    const identity = credentials.identity || model;
+    // 端点必须由调用方明确给出：自定义服务商留空时整首歌直接失败并提示，
+    // 不能静默回落到内置 DeepSeek（那会把用户为该服务准备的 key 发错地方）。
+    if (!credentials.endpoint) throw new Error('kotonoha-no-endpoint');
+    const grade = normalizeGranularity(granularity);
+    const cacheKey = songCacheKey(song, lines, grade);
     const cached = readCache(cacheKey);
-    /** @type {Record<string, number | {at: number, model: string}>} 失败行 → 负缓存条目 */
+    /** @type {Record<string, number | {at: number, id: string}>} 失败行 → 负缓存条目 */
     const failed = { ...(cached?.failed ?? {}) };
     const now = Date.now();
-    // 全命中才直接返回：有成功行、且没有失效（过期/换模型）需要重试的失败行。
+    // 全命中才直接返回：有成功行、且没有失效（过期/换服务）需要重试的失败行。
     // 全失败时 lines 是空对象，必须继续走下面的循环让负缓存有机会过期重试。
-    const pendingRetry = Object.values(failed).some((entry) => isFailureStale(entry, now, model));
+    const pendingRetry = Object.values(failed).some((entry) => isFailureStale(entry, now, identity));
     if (cached && Object.keys(cached.lines ?? {}).length > 0 && !pendingRetry) return cached.lines;
 
     /** @type {Record<string, any[]>} */
@@ -420,17 +476,17 @@ export async function annotateSong(context) {
             result[lineKey] = cached.lines[lineKey];
             continue;
         }
-        // 负缓存命中：同一模型、十分钟内这行请求过且失败，跳过，不再重烧 token。
-        // 换了模型则视为失效，立即重试——旧模型的失败不能挡新模型。
+        // 负缓存命中：同一服务商+模型、十分钟内这行请求过且失败，跳过，不再重烧 token。
+        // 换了服务/模型则视为失效，立即重试——旧服务的失败不能挡新服务。
         const failure = failed[lineKey];
-        if (failure !== undefined && !isFailureStale(failure, now, model)) continue;
-        if (failure !== undefined && isFailureStale(failure, now, model)) delete failed[lineKey];
+        if (failure !== undefined && !isFailureStale(failure, now, identity)) continue;
+        if (failure !== undefined && isFailureStale(failure, now, identity)) delete failed[lineKey];
         try {
             const words = await requestLine(fetchImpl, credentials, {
                 text,
                 translation,
                 kanaHint: rubyOf(line),
-            }, onUsage);
+            }, onUsage, grade);
             result[lineKey] = words;
             // 这行成功了，清掉它之前的失败标记。
             delete failed[lineKey];
@@ -444,14 +500,14 @@ export async function annotateSong(context) {
                 }
             }
         } catch {
-            // 单行失败：不写进结果，这行走降级；记进负缓存（带模型名），短期内不再重试。
-            failed[lineKey] = { at: now, model };
+            // 单行失败：不写进结果，这行走降级；记进负缓存（带服务商+模型），短期内不再重试。
+            failed[lineKey] = { at: now, id: identity };
         }
     }
 
-    // 清掉失效的失败标记（过期或换了模型），避免负缓存无限增长、也不挡新模型。
+    // 清掉失效的失败标记（过期或换了服务），避免负缓存无限增长、也不挡新服务。
     for (const [key, entry] of Object.entries(failed)) {
-        if (isFailureStale(entry, now, model)) delete failed[key];
+        if (isFailureStale(entry, now, identity)) delete failed[key];
     }
     if (Object.keys(result).length > 0 || Object.keys(failed).length > 0) {
         writeCache(cacheKey, { lines: result, failed, at: Date.now() });
@@ -461,10 +517,11 @@ export async function annotateSong(context) {
 
 /**
  * 直接读出缓存里的注解表（缓存命中时用它填充，不必重新请求）。
+ * @param {string} granularity 分词粒度档位
  * @returns {Record<string, { kana: string, romaji: string, cn: string }[]> | null}
  */
-export function readCachedTable(song, lines) {
-    const cached = readCache(songCacheKey(song, lines));
+export function readCachedTable(song, lines, granularity = 'medium') {
+    const cached = readCache(songCacheKey(song, lines, granularity));
     return cached && cached.lines ? cached.lines : null;
 }
 
@@ -475,14 +532,15 @@ export function readCachedTable(song, lines) {
  * 它会在 TTL 内跳过失败行、TTL 过期后只重试失败行。若直接拿
  * `cached.lines`（空对象也是 truthy）短路，负缓存重试在应用主路径
  * 就永远跑不到。
- * @param {string} model 当前模型名；换模型后旧失败记录视为失效，需要重试。
+ * @param {string} identity 当前服务商+模型身份；换服务后旧失败记录视为失效，需要重试。
+ * @param {string} granularity 分词粒度档位
  * @returns {boolean}
  */
-export function isCacheUsable(song, lines, model = 'deepseek-chat') {
-    const cached = readCache(songCacheKey(song, lines));
+export function isCacheUsable(song, lines, identity = 'deepseek-chat', granularity = 'medium') {
+    const cached = readCache(songCacheKey(song, lines, granularity));
     if (!cached || !cached.lines) return false;
     if (Object.keys(cached.lines).length === 0) return false;
     const failed = cached.failed ?? {};
     const now = Date.now();
-    return !Object.values(failed).some((entry) => isFailureStale(entry, now, model));
+    return !Object.values(failed).some((entry) => isFailureStale(entry, now, identity));
 }
